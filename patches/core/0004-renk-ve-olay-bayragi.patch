@@ -1,0 +1,508 @@
+diff --git a/src/core/libraries/kernel/threads/event_flag.cpp b/src/core/libraries/kernel/threads/event_flag.cpp
+index 4ad15ae..c42e0bf 100644
+--- a/src/core/libraries/kernel/threads/event_flag.cpp
++++ b/src/core/libraries/kernel/threads/event_flag.cpp
+@@ -1,13 +1,14 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-#include <condition_variable>
+-#include <mutex>
+-#include <thread>
++#include <cstring>
++#include <string>
+ 
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "core/libraries/kernel/orbis_error.h"
++#include "core/libraries/kernel/threads/event_flag_state.h"
++#include "core/libraries/kernel/threads/pthread.h"
+ #include "core/libraries/libs.h"
+ #ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
+ #include "core/guest_cpu/hle_call_adapter.h"
+@@ -25,156 +26,6 @@ constexpr int ORBIS_KERNEL_EVF_WAITMODE_OR = 0x02;
+ constexpr int ORBIS_KERNEL_EVF_WAITMODE_CLEAR_ALL = 0x10;
+ constexpr int ORBIS_KERNEL_EVF_WAITMODE_CLEAR_PAT = 0x20;
+ 
+-class EventFlagInternal {
+-public:
+-    enum class ClearMode { None, All, Bits };
+-    enum class WaitMode { And, Or };
+-    enum class ThreadMode { Single, Multi };
+-    enum class QueueMode { Fifo, ThreadPrio };
+-
+-    EventFlagInternal(const std::string& name, ThreadMode thread_mode, QueueMode queue_mode,
+-                      uint64_t bits)
+-        : m_name(name), m_thread_mode(thread_mode), m_queue_mode(queue_mode), m_bits(bits) {};
+-
+-    int Wait(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result, u32* ptr_micros) {
+-        std::unique_lock lock{m_mutex};
+-
+-        uint32_t micros = 0;
+-        bool infinitely = true;
+-        if (ptr_micros != nullptr) {
+-            micros = *ptr_micros;
+-            infinitely = false;
+-        }
+-
+-        if (m_thread_mode == ThreadMode::Single && m_waiting_threads > 0) {
+-            return ORBIS_KERNEL_ERROR_EPERM;
+-        }
+-
+-        auto const start = std::chrono::system_clock::now();
+-        m_waiting_threads++;
+-        auto waitFunc = [this, wait_mode, bits] {
+-            return (m_status == Status::Canceled || m_status == Status::Deleted ||
+-                    (wait_mode == WaitMode::And && (m_bits & bits) == bits) ||
+-                    (wait_mode == WaitMode::Or && (m_bits & bits) != 0));
+-        };
+-
+-        if (infinitely) {
+-            m_cond_var.wait(lock, waitFunc);
+-        } else {
+-            if (!m_cond_var.wait_for(lock, std::chrono::microseconds(micros), waitFunc)) {
+-                if (result != nullptr) {
+-                    *result = m_bits;
+-                }
+-                *ptr_micros = 0;
+-                --m_waiting_threads;
+-                return ORBIS_KERNEL_ERROR_ETIMEDOUT;
+-            }
+-        }
+-        --m_waiting_threads;
+-        if (result != nullptr) {
+-            *result = m_bits;
+-        }
+-
+-        auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+-                           std::chrono::system_clock::now() - start)
+-                           .count();
+-        if (result != nullptr) {
+-            *result = m_bits;
+-        }
+-
+-        if (ptr_micros != nullptr) {
+-            *ptr_micros = (elapsed >= micros ? 0 : micros - elapsed);
+-        }
+-
+-        if (m_status == Status::Canceled) {
+-            return ORBIS_KERNEL_ERROR_ECANCELED;
+-        } else if (m_status == Status::Deleted) {
+-            return ORBIS_KERNEL_ERROR_EACCES;
+-        }
+-
+-        if (clear_mode == ClearMode::All) {
+-            m_bits = 0;
+-        } else if (clear_mode == ClearMode::Bits) {
+-            m_bits &= ~bits;
+-        }
+-
+-        return ORBIS_OK;
+-    }
+-
+-    int Poll(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result) {
+-        u32 micros = 0;
+-        auto ret = Wait(bits, wait_mode, clear_mode, result, &micros);
+-        if (ret == ORBIS_KERNEL_ERROR_ETIMEDOUT) {
+-            // Poll returns EBUSY instead.
+-            ret = ORBIS_KERNEL_ERROR_EBUSY;
+-        }
+-        return ret;
+-    }
+-
+-    void Set(u64 bits) {
+-        std::unique_lock lock{m_mutex};
+-
+-        while (m_status != Status::Set) {
+-            m_mutex.unlock();
+-            std::this_thread::sleep_for(std::chrono::microseconds(10));
+-            m_mutex.lock();
+-        }
+-
+-        m_bits |= bits;
+-        m_cond_var.notify_all();
+-    }
+-
+-    void Clear(u64 bits) {
+-        std::unique_lock lock{m_mutex};
+-        while (m_status != Status::Set) {
+-            m_mutex.unlock();
+-            std::this_thread::sleep_for(std::chrono::microseconds(10));
+-            m_mutex.lock();
+-        }
+-
+-        m_bits &= bits;
+-    }
+-
+-    void Cancel(u64 setPattern, int* numWaitThreads) {
+-        std::unique_lock lock{m_mutex};
+-
+-        while (m_status != Status::Set) {
+-            m_mutex.unlock();
+-            std::this_thread::sleep_for(std::chrono::microseconds(10));
+-            m_mutex.lock();
+-        }
+-
+-        if (numWaitThreads) {
+-            *numWaitThreads = m_waiting_threads;
+-        }
+-
+-        m_status = Status::Canceled;
+-        m_bits = setPattern;
+-
+-        m_cond_var.notify_all();
+-
+-        while (m_waiting_threads > 0) {
+-            m_mutex.unlock();
+-            std::this_thread::sleep_for(std::chrono::microseconds(10));
+-            m_mutex.lock();
+-        }
+-
+-        m_status = Status::Set;
+-    }
+-
+-private:
+-    enum class Status { Set, Canceled, Deleted };
+-
+-    std::mutex m_mutex;
+-    std::condition_variable m_cond_var;
+-    Status m_status = Status::Set;
+-    int m_waiting_threads = 0;
+-    std::string m_name;
+-    ThreadMode m_thread_mode = ThreadMode::Single;
+-    QueueMode m_queue_mode = QueueMode::Fifo;
+-    u64 m_bits = 0;
+-};
+-
+ using OrbisKernelUseconds = u32;
+ using OrbisKernelEventFlag = EventFlagInternal*;
+ 
+@@ -226,10 +77,6 @@ int PS4_SYSV_ABI sceKernelCreateEventFlag(OrbisKernelEventFlag* ef, const char*
+         UNREACHABLE();
+     }
+ 
+-    if (queue_mode == EventFlagInternal::QueueMode::ThreadPrio) {
+-        LOG_ERROR(Kernel_Event, "ThreadPriority attr is not supported!");
+-    }
+-
+     *ef = new EventFlagInternal(std::string(pName), thread_mode, queue_mode, initPattern);
+ #ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
+     (void)Core::GuestCpu::PublishHostRange(*ef, sizeof(EventFlagInternal), true);
+@@ -245,6 +92,7 @@ int PS4_SYSV_ABI sceKernelDeleteEventFlag(OrbisKernelEventFlag ef) {
+ #ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
+     (void)Core::GuestCpu::RevokeHostRange(ef);
+ #endif
++    ef->Delete();
+     delete ef;
+     return ORBIS_OK;
+ }
+@@ -372,7 +220,8 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
+         UNREACHABLE();
+     }
+ 
+-    const int result = ef->Wait(bitPattern, wait, clear, pResultPat, pTimeout);
++    const int result = ef->Wait(bitPattern, wait, clear, pResultPat, pTimeout,
++                                g_curthread != nullptr ? g_curthread->attr.prio : 0);
+     if (result != ORBIS_OK && result != ORBIS_KERNEL_ERROR_ETIMEDOUT) {
+         LOG_DEBUG(Kernel_Event, "returned {:#x}", result);
+     }
+diff --git a/src/core/libraries/kernel/threads/event_flag_state.h b/src/core/libraries/kernel/threads/event_flag_state.h
+new file mode 100644
+index 0000000..d662ef2
+--- /dev/null
++++ b/src/core/libraries/kernel/threads/event_flag_state.h
+@@ -0,0 +1,212 @@
++// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <string>
++#include <utility>
++
++#include "common/types.h"
++#include "core/libraries/kernel/orbis_error.h"
++
++namespace Libraries::Kernel {
++
++/// Guest event flag. Set() decides under the lock which waiters are satisfied and records their
++/// result right away, so a Clear() or Set() that runs before the waiter is scheduled again cannot
++/// take back a wake-up that was already delivered.
++class EventFlagInternal {
++public:
++    enum class ClearMode { None, All, Bits };
++    enum class WaitMode { And, Or };
++    enum class ThreadMode { Single, Multi };
++    enum class QueueMode { Fifo, ThreadPrio };
++
++    EventFlagInternal(std::string name, ThreadMode thread_mode, QueueMode queue_mode, u64 bits)
++        : m_name(std::move(name)), m_thread_mode(thread_mode), m_queue_mode(queue_mode),
++          m_bits(bits) {}
++
++    /// @param priority Guest priority of the caller, lower is served first. Only used by
++    /// QueueMode::ThreadPrio.
++    int Wait(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result, u32* ptr_micros,
++             int priority = 0) {
++        using Clock = std::chrono::steady_clock;
++        std::unique_lock lock{m_mutex};
++
++        if (m_deleted) {
++            return ORBIS_KERNEL_ERROR_EACCES;
++        }
++        if (m_thread_mode == ThreadMode::Single && m_head != nullptr) {
++            return ORBIS_KERNEL_ERROR_EPERM;
++        }
++        if (IsSatisfied(bits, wait_mode)) {
++            if (result != nullptr) {
++                *result = m_bits;
++            }
++            Consume(bits, clear_mode);
++            return ORBIS_OK;
++        }
++        const u32 micros = ptr_micros != nullptr ? *ptr_micros : 0;
++        if (ptr_micros != nullptr && micros == 0) {
++            if (result != nullptr) {
++                *result = m_bits;
++            }
++            return ORBIS_KERNEL_ERROR_ETIMEDOUT;
++        }
++
++        Waiter waiter{
++            .bits = bits, .wait_mode = wait_mode, .clear_mode = clear_mode, .priority = priority};
++        Enqueue(waiter);
++        ++m_inside;
++
++        const auto start = Clock::now();
++        const auto done = [&waiter] { return waiter.state != WaitState::Pending; };
++        bool completed = true;
++        if (ptr_micros == nullptr) {
++            waiter.cv.wait(lock, done);
++        } else {
++            completed = waiter.cv.wait_until(lock, start + std::chrono::microseconds(micros), done);
++            const auto elapsed =
++                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
++            *ptr_micros = !completed || elapsed >= micros ? 0 : micros - static_cast<u32>(elapsed);
++        }
++
++        int ret = ORBIS_OK;
++        if (!completed) {
++            Unlink(waiter);
++            waiter.result = m_bits;
++            ret = ORBIS_KERNEL_ERROR_ETIMEDOUT;
++        } else if (waiter.state == WaitState::Canceled) {
++            ret = ORBIS_KERNEL_ERROR_ECANCELED;
++        } else if (waiter.state == WaitState::Deleted) {
++            ret = ORBIS_KERNEL_ERROR_EACCES;
++        }
++        if (result != nullptr) {
++            *result = waiter.result;
++        }
++        if (--m_inside == 0 && m_deleted) {
++            m_drained.notify_all();
++        }
++        return ret;
++    }
++
++    int Poll(u64 bits, WaitMode wait_mode, ClearMode clear_mode, u64* result) {
++        u32 micros = 0;
++        const int ret = Wait(bits, wait_mode, clear_mode, result, &micros);
++        // Poll returns EBUSY instead.
++        return ret == ORBIS_KERNEL_ERROR_ETIMEDOUT ? ORBIS_KERNEL_ERROR_EBUSY : ret;
++    }
++
++    void Set(u64 bits) {
++        std::scoped_lock lock{m_mutex};
++        m_bits |= bits;
++        for (Waiter* waiter = m_head; waiter != nullptr;) {
++            Waiter* const next = waiter->next;
++            if (IsSatisfied(waiter->bits, waiter->wait_mode)) {
++                const u64 delivered = m_bits;
++                Consume(waiter->bits, waiter->clear_mode);
++                Finish(*waiter, WaitState::Delivered, delivered);
++            }
++            waiter = next;
++        }
++    }
++
++    void Clear(u64 bits) {
++        std::scoped_lock lock{m_mutex};
++        m_bits &= bits;
++    }
++
++    void Cancel(u64 set_pattern, int* num_wait_threads) {
++        std::scoped_lock lock{m_mutex};
++        m_bits = set_pattern;
++        const int count = FinishAll(WaitState::Canceled);
++        if (num_wait_threads != nullptr) {
++            *num_wait_threads = count;
++        }
++    }
++
++    /// Wakes every waiter with EACCES and returns once none of them touches this object anymore,
++    /// after which it is safe to free.
++    void Delete() {
++        std::unique_lock lock{m_mutex};
++        m_deleted = true;
++        FinishAll(WaitState::Deleted);
++        m_drained.wait(lock, [this] { return m_inside == 0; });
++    }
++
++private:
++    enum class WaitState { Pending, Delivered, Canceled, Deleted };
++
++    /// Lives on the stack of the waiting thread and is linked while its state is Pending.
++    struct Waiter {
++        std::condition_variable cv{};
++        u64 bits{};
++        u64 result{};
++        WaitMode wait_mode{};
++        ClearMode clear_mode{};
++        int priority{};
++        WaitState state{WaitState::Pending};
++        Waiter* next{};
++    };
++
++    bool IsSatisfied(u64 bits, WaitMode mode) const {
++        return mode == WaitMode::And ? (m_bits & bits) == bits : (m_bits & bits) != 0;
++    }
++
++    void Consume(u64 bits, ClearMode mode) {
++        if (mode == ClearMode::All) {
++            m_bits = 0;
++        } else if (mode == ClearMode::Bits) {
++            m_bits &= ~bits;
++        }
++    }
++
++    void Enqueue(Waiter& waiter) {
++        Waiter** link = &m_head;
++        while (*link != nullptr &&
++               (m_queue_mode == QueueMode::Fifo || (*link)->priority <= waiter.priority)) {
++            link = &(*link)->next;
++        }
++        waiter.next = *link;
++        *link = &waiter;
++    }
++
++    void Unlink(Waiter& waiter) {
++        Waiter** link = &m_head;
++        while (*link != &waiter) {
++            link = &(*link)->next;
++        }
++        *link = waiter.next;
++    }
++
++    void Finish(Waiter& waiter, WaitState state, u64 result) {
++        Unlink(waiter);
++        waiter.result = result;
++        waiter.state = state;
++        waiter.cv.notify_one();
++    }
++
++    int FinishAll(WaitState state) {
++        int count = 0;
++        while (m_head != nullptr) {
++            Finish(*m_head, state, m_bits);
++            ++count;
++        }
++        return count;
++    }
++
++    std::mutex m_mutex;
++    std::condition_variable m_drained;
++    std::string m_name;
++    ThreadMode m_thread_mode = ThreadMode::Single;
++    QueueMode m_queue_mode = QueueMode::Fifo;
++    u64 m_bits = 0;
++    Waiter* m_head = nullptr;
++    int m_inside = 0;
++    bool m_deleted = false;
++};
++
++} // namespace Libraries::Kernel
+diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
+index f7de2e7..a1a54ff 100644
+--- a/src/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -30,6 +30,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <csetjmp>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <filesystem>
+@@ -678,19 +679,37 @@ Frame* Presenter::PrepareLastFrame() {
+     return frame;
+ }
+ 
+-static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat format) {
++/// The embedded X11 server on Android copies the presented pixels into an RGBA bitmap without
++/// looking at the swapchain format, so with a BGRA swapchain red and blue reach the screen
++/// exchanged.
++static bool IsScreenRedBlueSwapped(vk::Format swapchain_format) {
+ #ifdef ENABLE_BACHATA_RUNTIME
+-    // The embedded X11 server's DRI3 path exposes the guest frame with the opposite R/B
+-    // memory order from desktop WSI. Compensate in the sampled image view.
+-    switch (format) {
+-    case Libraries::VideoOut::PixelFormat::A8B8G8R8Srgb:
+-        return vk::Format::eB8G8R8A8Srgb;
+-    case Libraries::VideoOut::PixelFormat::A8R8G8B8Srgb:
+-        return vk::Format::eR8G8B8A8Srgb;
+-    default:
+-        break;
+-    }
++    return swapchain_format == vk::Format::eB8G8R8A8Unorm ||
++           swapchain_format == vk::Format::eB8G8R8A8Srgb;
++#else
++    return false;
+ #endif
++}
++
++/// Manual red/blue exchange, for titles whose colors are still wrong on some driver.
++static bool IsRedBlueSwapForced() {
++    static const bool forced = [] {
++        const char* value = std::getenv("BACHATA_RB_SWIZZLE");
++        return value != nullptr && *value != '\0' && *value != '0' && *value != 'f' &&
++               *value != 'F';
++    }();
++    return forced;
++}
++
++static vk::Format GetReadbackFormat(vk::Format swapchain_format) {
++    if (!IsScreenRedBlueSwapped(swapchain_format)) {
++        return swapchain_format;
++    }
++    return swapchain_format == vk::Format::eB8G8R8A8Srgb ? vk::Format::eR8G8B8A8Srgb
++                                                         : vk::Format::eR8G8B8A8Unorm;
++}
++
++static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat format) {
+     switch (format) {
+     case Libraries::VideoOut::PixelFormat::A8B8G8R8Srgb:
+         return vk::Format::eR8G8B8A8Srgb;
+@@ -748,6 +767,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+     view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
+     // Exclude alpha from output frame to avoid blending with UI.
+     view_info.mapping.a = vk::ComponentSwizzle::eOne;
++    // Compensate in the sampled view, whatever the guest pixel format is (8 or 10 bit).
++    if (IsScreenRedBlueSwapped(swapchain.GetSurfaceFormat().format) != IsRedBlueSwapForced()) {
++        view_info.mapping.r = vk::ComponentSwizzle::eB;
++        view_info.mapping.b = vk::ComponentSwizzle::eR;
++    }
+ 
+     auto& image = texture_cache.GetImage(image_id);
+     auto image_view = *image.FindView(view_info).image_view;
+@@ -1088,7 +1112,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+                 BuildScreenshotPaths(ScreenshotKind::WithOverlays, capture_with_overlays_count),
+                 extent.width, extent.height,
+                 swapchain.GetHDR() ? vk::Format::eA2B10G10R10UnormPack32
+-                                   : swapchain.GetSurfaceFormat().format,
++                                   : GetReadbackFormat(swapchain.GetSurfaceFormat().format),
+                 swapchain.GetHDR());
+             auto& readback = pending_screenshots.back();
+ 
