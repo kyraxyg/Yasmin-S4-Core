@@ -27,3 +27,22 @@ git submodule update --init externals/libdeflate
 uygulama `android/BachataS4` içinde `./gradlew :app:assembleFdroidDebug` ile derlenir. Ayrıntı ve sınamalar: [docs/rapor.md](../docs/rapor.md).
 
 Yamalar GPL-2.0-or-later lisanslıdır, `0002` içindeki değişikliklerin sahipleri `core/upstream-alinanlar.txt` dosyasındadır.
+
+## GitHub'da derleme
+
+`.github/workflows/apk.yml` yamalar veya betikler değiştiğinde APK'yı kendiliğinden derler. Bitince APK,
+Actions sekmesinde ilgili çalışmanın altındaki **Artifacts** bölümünde 30 gün durur.
+
+- **İmza:** `YASMIN_IMZA` adlı gizli değer (Settings > Secrets and variables > Actions) imza dosyasının base64
+  metnidir. Tanımlı değilse APK geçici bir imzayla derlenir ve kurulu Yasmin'in üstüne kurulamaz.
+- **Kaynak depoları:** Taşınır veya silinirse yeni adresler aynı sayfanın Variables bölümüne `CEKIRDEK_ADRESI`
+  ve `UYGULAMA_ADRESI` olarak yazılır. Yeni depoda tablodaki commit bulunmalıdır.
+
+Bilgisayarda aynı adımlar (Ubuntu 24.04, node 20+):
+
+```bash
+sudo bash scripts/derleme-paketleri.sh
+bash scripts/kaynak-hazirla.sh cekirdek core
+bash scripts/kaynak-hazirla.sh uygulama app
+bash scripts/calisma-paketi.sh core app
+```
