@@ -12,6 +12,7 @@ git apply --index /yol/patches/core/0001-dlc-ve-pkg.patch
 git apply --index /yol/patches/core/0002-upstream-duzeltmeleri.patch
 git apply --index /yol/patches/core/0003-hizlandirma.patch
 git apply --index /yol/patches/core/0004-renk-ve-olay-bayragi.patch
+git apply --index /yol/patches/core/0005-is-parcaciklari.patch
 ```
 
 Uygulama kaynağında:
@@ -20,6 +21,7 @@ Uygulama kaynağında:
 git apply --index /yol/patches/android/0001-dlc-ve-guncelleme-ayri-klasor.patch
 git apply --index /yol/patches/android/0002-yasmin-arayuzu.patch
 git apply --index /yol/patches/android/0003-calisma-paketi-ve-ayri-kimlik.patch
+git apply --index /yol/patches/android/0004-ekran-yonu.patch
 git submodule update --init externals/libdeflate
 ```
 

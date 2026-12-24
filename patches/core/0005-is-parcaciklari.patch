@@ -1,0 +1,431 @@
+From c51d82f2650a92c9a41f62e7a111ee4b301b2589 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 20:16:26 +0000
+Subject: [PATCH] Accept small opaque values as thread arguments, log what a
+ stalled game waits for
+
+Every pointer between 1 and 4095 was refused with EFAULT, including void* arguments that are not
+addresses. Games hand their workers an index that way, so all but the first worker of a pool
+were never created and the game waited for them forever on a black screen.
+
+When a game stops sending frames for 10 and 30 seconds, the log now lists every guest thread with
+the HLE function it is inside of.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BxxEDRzgpTunqah2BwAKBb
+---
+ CMakeLists.txt                         |  2 +
+ src/core/guest_cpu/fex_hle_bridge.cpp  |  2 +
+ src/core/guest_cpu/hle_activity.cpp    | 69 +++++++++++++++++++
+ src/core/guest_cpu/hle_activity.h      | 43 ++++++++++++
+ src/core/guest_cpu/hle_call_adapter.h  |  5 +-
+ src/core/libraries/videoout/driver.cpp | 43 ++++++++++++
+ tests/CMakeLists.txt                   | 22 +++++++
+ tests/core/test_hle_call_adapter.cpp   | 91 ++++++++++++++++++++++++++
+ 8 files changed, 276 insertions(+), 1 deletion(-)
+ create mode 100644 src/core/guest_cpu/hle_activity.cpp
+ create mode 100644 src/core/guest_cpu/hle_activity.h
+ create mode 100644 tests/core/test_hle_call_adapter.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1d4edf8..1b79895 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1011,6 +1011,8 @@ if (ENABLE_FEX_GUEST_CPU)
+         src/core/guest_cpu/fex_hle_bridge.cpp
+         src/core/guest_cpu/fex_hle_bridge.h
+         src/core/guest_cpu/guest_callback.h
++        src/core/guest_cpu/hle_activity.cpp
++        src/core/guest_cpu/hle_activity.h
+         src/core/guest_cpu/hle_call_adapter.cpp
+         src/core/guest_cpu/hle_call_adapter.h
+     )
+diff --git a/src/core/guest_cpu/fex_hle_bridge.cpp b/src/core/guest_cpu/fex_hle_bridge.cpp
+index 9c9ac6b..07d48c8 100644
+--- a/src/core/guest_cpu/fex_hle_bridge.cpp
++++ b/src/core/guest_cpu/fex_hle_bridge.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include "fex_hle_bridge.h"
++#include "hle_activity.h"
+ #include "hle_trace.h"
+ 
+ #include <algorithm>
+@@ -92,6 +93,7 @@ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
+     frame.revoke_host_range = RevokeHostRange;
+     frame.host_range_context = this;
+     const ActiveHleCallScope active_frame{frame};
++    const HleActivityScope activity{*adapter, frame.gpr[detail::SysVIntegerArgs[0]]};
+     const auto result = adapter->Invoke(frame);
+     if (const auto* failure = std::get_if<HleCallFailure>(&result)) {
+         if (trace) {
+diff --git a/src/core/guest_cpu/hle_activity.cpp b/src/core/guest_cpu/hle_activity.cpp
+new file mode 100644
+index 0000000..5dcda80
+--- /dev/null
++++ b/src/core/guest_cpu/hle_activity.cpp
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MIT
++
++#include "hle_activity.h"
++
++#include "common/thread.h"
++
++#include <mutex>
++
++namespace Core::GuestCpu {
++namespace {
++
++std::mutex threads_mutex;
++struct ThreadEntry;
++std::vector<ThreadEntry*> threads;
++
++struct ThreadEntry {
++    HleThreadActivity activity;
++    std::string name;
++
++    ThreadEntry() : name{Common::GetCurrentThreadName()} {
++        std::scoped_lock lock{threads_mutex};
++        threads.push_back(this);
++    }
++
++    ~ThreadEntry() {
++        std::scoped_lock lock{threads_mutex};
++        std::erase(threads, this);
++    }
++};
++
++HleThreadActivity& CurrentActivity() {
++    thread_local ThreadEntry entry;
++    return entry.activity;
++}
++
++} // namespace
++
++HleActivityScope::HleActivityScope(const HleCallAdapter& adapter, u64 first_argument)
++    : activity{CurrentActivity()}, previous{activity.current.load(std::memory_order_relaxed)},
++      previous_argument{activity.first_argument.load(std::memory_order_relaxed)} {
++    activity.first_argument.store(first_argument, std::memory_order_relaxed);
++    activity.current.store(&adapter, std::memory_order_relaxed);
++    // Only this thread writes, so no atomic read-modify-write is needed.
++    activity.calls.store(activity.calls.load(std::memory_order_relaxed) + 1,
++                         std::memory_order_relaxed);
++}
++
++HleActivityScope::~HleActivityScope() {
++    activity.current.store(previous, std::memory_order_relaxed);
++    activity.first_argument.store(previous_argument, std::memory_order_relaxed);
++}
++
++std::vector<HleThreadSnapshot> SnapshotHleActivity() {
++    std::scoped_lock lock{threads_mutex};
++    std::vector<HleThreadSnapshot> result;
++    result.reserve(threads.size());
++    for (const ThreadEntry* entry : threads) {
++        const auto* call = entry->activity.current.load(std::memory_order_relaxed);
++        result.push_back({
++            .thread = entry->name,
++            .call = call != nullptr ? std::string{call->Name()} : std::string{},
++            .first_argument = entry->activity.first_argument.load(std::memory_order_relaxed),
++            .calls = entry->activity.calls.load(std::memory_order_relaxed),
++        });
++    }
++    return result;
++}
++
++} // namespace Core::GuestCpu
+diff --git a/src/core/guest_cpu/hle_activity.h b/src/core/guest_cpu/hle_activity.h
+new file mode 100644
+index 0000000..436e3ec
+--- /dev/null
++++ b/src/core/guest_cpu/hle_activity.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "hle_call_adapter.h"
++
++#include <atomic>
++#include <string>
++#include <vector>
++
++namespace Core::GuestCpu {
++
++/// What one guest thread is doing, kept cheap enough to update on every HLE call.
++struct HleThreadActivity {
++    std::atomic<const HleCallAdapter*> current{};
++    std::atomic<u64> first_argument{};
++    std::atomic<u64> calls{};
++};
++
++/// Marks the calling thread as being inside an HLE call. Calls can nest through guest callbacks.
++class HleActivityScope final {
++public:
++    HleActivityScope(const HleCallAdapter& adapter, u64 first_argument);
++    ~HleActivityScope();
++    HleActivityScope(const HleActivityScope&) = delete;
++    HleActivityScope& operator=(const HleActivityScope&) = delete;
++
++private:
++    HleThreadActivity& activity;
++    const HleCallAdapter* previous;
++    u64 previous_argument;
++};
++
++struct HleThreadSnapshot {
++    std::string thread;
++    std::string call; ///< HLE function the thread is inside of, empty while it runs guest code
++    u64 first_argument{};
++    u64 calls{};
++};
++
++/// Every live thread that made at least one HLE call.
++[[nodiscard]] std::vector<HleThreadSnapshot> SnapshotHleActivity();
++
++} // namespace Core::GuestCpu
+diff --git a/src/core/guest_cpu/hle_call_adapter.h b/src/core/guest_cpu/hle_call_adapter.h
+index 69969f8..71c1aba 100644
+--- a/src/core/guest_cpu/hle_call_adapter.h
++++ b/src/core/guest_cpu/hle_call_adapter.h
+@@ -236,7 +236,10 @@ std::optional<T> DecodeArgument(CallCursor& cursor) {
+                 !cursor.frame.validate_range(cursor.frame.validate_context,
+                                              static_cast<std::uintptr_t>(*value), minimum_size,
+                                              !std::is_const_v<std::remove_pointer_t<T>>)) {
+-                if (*value < 4096) {
++                // void* often carries an opaque value instead of an address, e.g. the worker index
++                // games pass as the argument of a new thread. Refusing small ones here meant that
++                // those threads were never created.
++                if (*value < 4096 && !std::is_void_v<PointedTo>) {
+                     return std::nullopt;
+                 }
+             }
+diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
+index df6df10..2c231b1 100644
+--- a/src/core/libraries/videoout/driver.cpp
++++ b/src/core/libraries/videoout/driver.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <atomic>
++#include <chrono>
+ #include <optional>
+ 
+ #include "common/assert.h"
+@@ -16,6 +17,9 @@
+ #include "imgui/renderer/imgui_core.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++#include "core/guest_cpu/hle_activity.h"
++#endif
+ 
+ extern std::unique_ptr<Vulkan::Presenter> presenter;
+ extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+@@ -29,6 +33,41 @@ static std::atomic_uint32_t queue_traces{};
+ static std::atomic_uint32_t dequeue_traces{};
+ static std::atomic_uint32_t present_traces{};
+ 
++/// Writes down what every guest thread waits for when the game stops sending frames, so that a report
++/// of a black or frozen screen says where the game got stuck.
++class StallReporter {
++public:
++    void OnFrame() {
++        last_frame = Clock::now();
++        reports = 0;
++    }
++
++    void OnIdle() {
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++        // 10 and 30 seconds after the last frame. Comparing both shows which threads still move.
++        if (reports >= 2 || Clock::now() - last_frame < std::chrono::seconds(reports ? 30 : 10)) {
++            return;
++        }
++        ++reports;
++        const auto threads = Core::GuestCpu::SnapshotHleActivity();
++        LOG_WARNING(Lib_VideoOut, "BACHATA_STALL no frame for {} s, gpu_idle={}, {} guest threads",
++                    std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_frame)
++                        .count(),
++                    liverpool->IsGpuIdle(), threads.size());
++        for (const auto& thread : threads) {
++            LOG_WARNING(Lib_VideoOut, "BACHATA_STALL thread='{}' in={} arg0={:#x} calls={}",
++                        thread.thread, thread.call.empty() ? "guest code" : thread.call,
++                        thread.first_argument, thread.calls);
++        }
++#endif
++    }
++
++private:
++    using Clock = std::chrono::steady_clock;
++    Clock::time_point last_frame{Clock::now()};
++    int reports{};
++};
++
+ constexpr static bool Is32BppPixelFormat(PixelFormat format) {
+     switch (format) {
+     case PixelFormat::A8R8G8B8Srgb:
+@@ -418,6 +457,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+     Common::SetCurrentThreadRealtime(vblank_period);
+ 
+     Common::AccurateTimer timer{vblank_period};
++    StallReporter stall_reporter;
+ 
+     const auto receive_request = [this] -> Request {
+         std::scoped_lock lk{mutex};
+@@ -434,6 +474,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+ 
+         if (DebugState.IsGuestThreadsPaused()) {
+             DrawLastFrame();
++            stall_reporter.OnFrame();
+             timer.End();
+             continue;
+         }
+@@ -444,6 +485,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+         if (vblank_status.count % (main_port.flip_rate + 1) == 0) {
+             const auto request = receive_request();
+             if (!request) {
++                stall_reporter.OnIdle();
+                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
+                     if (!main_port.is_open) {
+                         DrawBlankFrame();
+@@ -458,6 +500,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+                              request.flip_arg);
+                 }
+                 Flip(request);
++                stall_reporter.OnFrame();
+                 FRAME_END;
+             }
+         }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d09b28d..8ce3efa 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -546,6 +546,28 @@ gtest_discover_tests(shadps4_hle_trace_test
+     DISCOVERY_TIMEOUT 60
+ )
+ 
++# ===========================================================================
++# Guest to host call arguments and the per-thread activity record
++# ===========================================================================
++
++add_executable(shadps4_hle_call_adapter_test
++    ${CMAKE_SOURCE_DIR}/src/core/guest_cpu/hle_activity.cpp
++    ${CMAKE_SOURCE_DIR}/src/core/guest_cpu/hle_call_adapter.cpp
++    core/test_hle_call_adapter.cpp
++)
++target_include_directories(shadps4_hle_call_adapter_test PRIVATE
++    ${CMAKE_SOURCE_DIR}/src
++    ${CMAKE_SOURCE_DIR}
++)
++target_compile_features(shadps4_hle_call_adapter_test PRIVATE cxx_std_23)
++target_link_libraries(shadps4_hle_call_adapter_test PRIVATE
++    GTest::gtest_main
++)
++gtest_discover_tests(shadps4_hle_call_adapter_test
++    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
++    DISCOVERY_TIMEOUT 60
++)
++
+ # ===========================================================================
+ # Memory patch selection seam (Milestone 1)
+ # ===========================================================================
+diff --git a/tests/core/test_hle_call_adapter.cpp b/tests/core/test_hle_call_adapter.cpp
+new file mode 100644
+index 0000000..74d975d
+--- /dev/null
++++ b/tests/core/test_hle_call_adapter.cpp
+@@ -0,0 +1,91 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <cerrno>
++#include <latch>
++#include <string>
++#include <thread>
++#include <gtest/gtest.h>
++
++#include "core/guest_cpu/hle_activity.h"
++#include "core/guest_cpu/hle_call_adapter.h"
++
++namespace Common {
++std::string GetCurrentThreadName() {
++    return "test thread";
++}
++} // namespace Common
++
++namespace {
++
++using namespace Core::GuestCpu;
++
++bool OnlyStackIsMapped(void*, std::uintptr_t, std::size_t, bool) {
++    return false;
++}
++
++void* seen{};
++
++// Same shape as pthread_create_name_np
++int CreateThread(u64* thread, const u64* attr, void* (*entry)(void*), void* arg, const char* name) {
++    seen = arg;
++    return 7;
++}
++
++HleCallFrame MakeFrame(u64 thread, u64 arg, u64 name) {
++    HleCallFrame frame{};
++    frame.validate_range = OnlyStackIsMapped;
++    frame.gpr[7] = thread; // rdi
++    frame.gpr[6] = 0;      // rsi
++    frame.gpr[2] = 0x1000; // rdx
++    frame.gpr[1] = arg;    // rcx
++    frame.gpr[8] = name;   // r8
++    return frame;
++}
++
++TEST(HleCallAdapter, PassesSmallOpaqueThreadArguments) {
++    const auto adapter = MakeHleCallAdapter(&CreateThread);
++    for (u64 index = 0; index < 4; ++index) {
++        seen = reinterpret_cast<void*>(~0ULL);
++        auto frame = MakeFrame(0x10000, index, 0x20000);
++        ASSERT_TRUE(std::holds_alternative<bool>(adapter->Invoke(frame))) << index;
++        EXPECT_EQ(reinterpret_cast<u64>(seen), index);
++        EXPECT_EQ(frame.gpr[0], 7u);
++    }
++}
++
++TEST(HleCallAdapter, StillRefusesSmallTypedPointers) {
++    const auto adapter = MakeHleCallAdapter(&CreateThread);
++    auto bad_thread = MakeFrame(8, 0, 0);
++    const auto first = adapter->Invoke(bad_thread);
++    ASSERT_TRUE(std::holds_alternative<HleCallFailure>(first));
++    EXPECT_EQ(std::get<HleCallFailure>(first).error, EFAULT);
++    auto bad_name = MakeFrame(0x10000, 0, 16);
++    EXPECT_TRUE(std::holds_alternative<HleCallFailure>(adapter->Invoke(bad_name)));
++}
++
++TEST(HleActivity, ShowsTheCallAThreadIsInsideOf) {
++    HleCallRegistry registry;
++    const auto outer = registry.Register(MakeHleCallAdapter(&CreateThread), "outer");
++    const auto inner = registry.Register(MakeHleCallAdapter(&CreateThread), "inner");
++    std::latch ready{1};
++    std::latch finish{1};
++    std::thread worker{[&] {
++        const HleActivityScope first{*outer, 0x1234};
++        { const HleActivityScope nested{*inner, 1}; }
++        ready.count_down();
++        finish.wait();
++    }};
++    ready.wait();
++    const auto during = SnapshotHleActivity();
++    finish.count_down();
++    worker.join();
++    ASSERT_EQ(during.size(), 1u);
++    EXPECT_EQ(during[0].thread, "test thread");
++    EXPECT_EQ(during[0].call, "outer");
++    EXPECT_EQ(during[0].first_argument, 0x1234u);
++    EXPECT_EQ(during[0].calls, 2u);
++    EXPECT_TRUE(SnapshotHleActivity().empty());
++}
++
++} // namespace
+-- 
+2.43.0
+

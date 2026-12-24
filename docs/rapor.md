@@ -93,4 +93,13 @@ Eksikler: kumanda titreşimi ve hareket algılayıcısı ayarları saklanır, em
 - QEMU 8.2.2, `STLUR` komutunda eksi konumu yanlış hesaplıyor. Bu komutu kullanan işlemci modellerinde (A710, max) örnek program bu yüzden çöküyor; hata öykünücünün.
 - FEX'in kendi sınaması Cortex-A710 modelinde geçti, A76 modelinde `Bus error` ile durdu. Sistemin kendi kitaplıklarıyla da aynı oluyor; nedeni bulunmadı.
 - APK: `com.yasmin.s4`, 175 MB. Orijinal Bachata ile yan yana kurulur, onun oyunlarını görmez.
-- **Telefonda hiçbir şey denenmedi.** FPS kazancı, Adreno turbo, Turnip sürücüleri, Android'deki renkler ve gerçek oyun paketleri cihazda sınanmalı.
+- **Telefonda doğrulanmayanlar:** FPS kazancı, Adreno turbo, Turnip sürücüleri, Android'deki renkler ve gerçek oyun paketleri cihazda sınanmalı.
+
+## İlk cihaz denemesi: AYN Odin 3 (Snapdragon 8 Elite, Android 15)
+
+Çekirdek ve Turnip açıldı, Ratchet & Clank 01.09 güncellemesiyle tanındı, ama siyah ekranda kaldı.
+
+- **Neden:** FEX köprüsü 1 ile 4095 arasındaki her işaretçi değerini geçersiz adres sayıp çağrıyı reddediyordu. Oyunlar yeni iş parçacığına çoğu zaman adres yerine sıra numarası verir. Günlükte iki dörtlü grubun her birinde 1, 2 ve 3 numaralı işçiler açılmamış; oyun tek kare gönderip durmuş. Hata özgün çekirdekte de var.
+- **Düzeltme:** `patches/core/0005-is-parcaciklari.patch`. Aynı davranış küçük bir PS4 programıyla eski çekirdekte üretildi, yenisinde dört işçi de açılıp işini bitirdi. (QEMU bu denemelerin yarısından çoğunda kendi içinde çöküyor; eski çekirdekte de aynı.) Oyunun kendisi yeni sürümle henüz denenmedi.
+- **Yeni kayıt:** Oyun 10 ve 30 saniye kare göndermezse günlüğe `BACHATA_STALL` satırları yazılır: hangi iş parçacığı hangi işlevde bekliyor.
+- **Ekran yönü:** Uygulama varsayılan olarak dikeye kilitliydi. Artık cihazı izler; menüdeki düğme otomatik, yatay ve dikey arasında geçer (`patches/android/0004-ekran-yonu.patch`).
