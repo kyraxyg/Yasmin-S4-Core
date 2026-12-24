@@ -57,7 +57,11 @@ Alınanların ağırlığı gölgelendirici çevirici, video çekirdeği, ses, k
 
 ## 5. Arayüz
 
-Taslak ve öneri listesi `docs/ui/mockup.html`. Görünen "kodların" kaynağı `generate-android-settings-catalog.mjs`: 91 ayarın adını C++ değişkenlerinden türetiyor.
+Taslak `docs/ui/mockup.html`. İlk taslak orijinalin bazı işlevlerini atladığı için bırakıldı. İkincisi 0.1.8 kaynağının envanteri üstüne kuruldu: 93 çekirdek ve 118 Box64 ayarının tamamı, zip'ten sürücü ekleme, oyuna özel sürücü ve ayar, kumanda ve dokunmatik düzeni. Denetim listesi her işlevin taslaktaki yerini gösterir.
+
+- Kod isteyen ayarlar adlarıyla açılır liste oldu. Konsol dili 31 dili gösterir, karşılıklar çekirdeğin kendi tablosundan alındı.
+- Renk düzeltmesi 0.1.8 kaynağında ve çekirdekte yok, eklenmesi gerekir.
+- 0.1.8'den sonraki uygulama sürümlerinin kaynağı kapalı. PS5 desteği gibi yeni ekranlar taslakta yok.
 
 ## 6. İncelenen diğer depolar
 
