@@ -55,13 +55,25 @@ Alınanların ağırlığı gölgelendirici çevirici, video çekirdeği, ses, k
 
 Çakışan commitlerin çoğu bellek yöneticisi, bağlayıcı ve ağ katmanının yeniden yazımına bağlı. Bunları almak için çatalın tamamını yeni sürüme taşımak gerekir: 209 dosya, 98 çakışma. Bu ayrı bir iş ve cihazda oyun oyun deneme ister.
 
-## 5. Arayüz
+## 5. Arayüz: gerçek uygulamaya yazıldı
 
-Taslak `docs/ui/mockup.html`. İlk taslak orijinalin bazı işlevlerini atladığı için bırakıldı. İkincisi 0.1.8 kaynağının envanteri üstüne kuruldu: 93 çekirdek ve 118 Box64 ayarının tamamı, zip'ten sürücü ekleme, oyuna özel sürücü ve ayar, kumanda ve dokunmatik düzeni. Denetim listesi her işlevin taslaktaki yerini gösterir.
+Yama `patches/android/0002-yasmin-arayuzu.patch`, görüntüler `docs/ui/ekranlar/`, onaylanan taslak `docs/ui/mockup.html`.
 
-- Kod isteyen ayarlar adlarıyla açılır liste oldu. Konsol dili 31 dili gösterir, karşılıklar çekirdeğin kendi tablosundan alındı.
-- Renk düzeltmesi 0.1.8 kaynağında ve çekirdekte yok, eklenmesi gerekir.
-- 0.1.8'den sonraki uygulama sürümlerinin kaynağı kapalı. PS5 desteği gibi yeni ekranlar taslakta yok.
+- **Ayarlar:** 88 çekirdek ve 118 Box64 ayarının tamamı Türkçe ad, açıklama ve arama ile. Kod isteyenler açılır liste. Taslaktaki 93 sayısı yanlıştı: beş ayar bu çekirdekte yok.
+- **Oyuna özel:** ayar, sürücü, renk düzeltmesi, Adreno turbo, kumanda ve dokunmatik düzen genelden ayrı seçilir.
+- **Sürücüler:** gömülü Turnip sürücüleri her sürümde listede, zip ile yenisi eklenir.
+- **Renk düzeltmesi:** oyun içi menüden canlı değişir, o oyuna kaydedilir.
+- **Kayıtlar (yeni):** yedekle, geri yükle, dışa ve içe aktar.
+
+Orijinal uygulamada bulunup düzeltilen hatalar:
+
+- Kumanda eşlemesi kaydediliyor ama oyuna hiç gitmiyordu.
+- Tuşlar sırayla tanıtılırken basılı kalan çubuk sonraki tuşa da yazılıyordu.
+- Oyuna özel dokunmatik düzen, genel düzenden değil fabrika düzeninden başlıyordu.
+- Oyun kapanırken yeniden başlatma isteği kayboluyordu.
+- Oyun kendi isteğiyle kapanınca siyah ekran kalıyordu.
+
+Eksikler: kumanda titreşimi ve hareket algılayıcısı ayarları saklanır, emülatör bunları iletmez. Oyunu gerçekten duraklatma yok. "Uyumluluk raporu gönder" alınmadı.
 
 ## 6. İncelenen diğer depolar
 
@@ -71,8 +83,8 @@ Taslak `docs/ui/mockup.html`. İlk taslak orijinalin bazı işlevlerini atladı�
 
 ## Doğrulama
 
-- Üç yama birlikte ARM64 olarak derlendi ve bağlandı (clang 19, FEX açık).
-- Derlenen çekirdek, ARM64 öykünücüsünde örnek oyun, güncelleme ve eklentiyi doğru klasörlere kurdu.
-- Android `core:data` testleri: 69 testin hepsi geçti. Uygulamanın Kotlin kodu derlendi.
-- Deponun kaynak testleri: 48 dosyanın 18'i değişiklikten önce de geçmiyordu, yamalar yeni hata eklemedi.
-- **APK üretilmedi, telefonda hiçbir oyun açılmadı.** APK için Debian çalışma ortamının ve grafik sürücüsünün de paketlenmesi gerekir.
+- Çekirdek yamaları birlikte ARM64 olarak derlendi ve bağlandı (clang 19, FEX açık). Örnek oyun, güncelleme ve eklenti ARM64 öykünücüsünde doğru klasörlere kuruldu.
+- Uygulamanın 343 birim testi geçti. İki sürüm türü (F-Droid, Play) derlendi.
+- Uygulamanın tamamı Robolectric üzerinde açıldı: ekranlar arası gezinti, yön tuşları, başlatma, oyun içi menü, çökme, yeniden başlatma ve temiz çıkış denendi.
+- F-Droid hata ayıklama APK'sı yerel kitaplıklarıyla üretildi, ama **oyun açamaz**: içinde `assets/runtime/runtime.zip` yok. Bu paket yeni çekirdeği, Box64/FEX'i ve Debian ortamını taşır; `runtime/scripts` ile ayrıca üretilmelidir.
+- **Telefonda hiçbir şey denenmedi.** FPS kazancı, Adreno turbo, renk düzeltmesi ve gerçek oyun paketleri cihazda sınanmalı.
