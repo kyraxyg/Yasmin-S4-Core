@@ -1,0 +1,658 @@
+From 668e1954fedea04f2159ad5c3ecafb13cc676239 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:17:27 +0000
+Subject: [PATCH] Install updates and add-ons in their own folders
+
+An add-on extracted over the game replaced its param.sfo, and the library then showed the
+game under the add-on's name. Add-ons now go to the emulator's addcont folder and updates
+to games/<id>-patch. A game that was damaged this way can be installed again in place.
+---
+ .../android/service/ImportService.kt          |  42 ++++--
+ .../bachatas4/android/data/ContentImporter.kt |  43 ------
+ .../bachatas4/android/data/ExtraContent.kt    | 129 ++++++++++++++++++
+ .../bachatas4/android/data/GameRepository.kt  |  14 +-
+ .../com/bachatas4/android/data/LibrarySync.kt |  10 +-
+ .../bachatas4/android/data/ParamSfoReader.kt  |  26 +++-
+ .../android/data/ContentImporterTest.kt       |  65 ---------
+ .../android/data/ExtraContentInstallerTest.kt | 103 ++++++++++++++
+ .../bachatas4/android/data/LibrarySyncTest.kt |  26 ++++
+ 9 files changed, 328 insertions(+), 130 deletions(-)
+ create mode 100644 android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ExtraContent.kt
+ create mode 100644 android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ExtraContentInstallerTest.kt
+
+diff --git a/android/BachataS4/app/src/main/kotlin/com/bachatas4/android/service/ImportService.kt b/android/BachataS4/app/src/main/kotlin/com/bachatas4/android/service/ImportService.kt
+index 456e2ba..2bf4258 100644
+--- a/android/BachataS4/app/src/main/kotlin/com/bachatas4/android/service/ImportService.kt
++++ b/android/BachataS4/app/src/main/kotlin/com/bachatas4/android/service/ImportService.kt
+@@ -33,6 +33,8 @@ import com.bachatas4.android.data.InstallManifestIo
+ import com.bachatas4.android.data.InstallValidator
+ import com.bachatas4.android.data.OverlayRecord
+ import com.bachatas4.android.data.ParamSfoReader
++import com.bachatas4.android.data.ContentKind
++import com.bachatas4.android.data.ExtraContentInstaller
+ import com.bachatas4.android.data.PkgKeyStore
+ import com.bachatas4.android.model.RuntimeErrorCode
+ import com.bachatas4.android.runtime.pkg.PkgExtractor
+@@ -590,9 +592,31 @@ class ImportService : Service() {
+                 )
+                 Log.i(TAG, "pkg metadata id=${resolved.id} title=${resolved.title}")
+ 
++                if (ContentKind.of(sfo) != ContentKind.GAME) {
++                    if (!GameInstallVerifier.canLaunch(filesDir, "games/${resolved.id}")) {
++                        failInstall(
++                            InstallErrorCode.BASE_MISSING,
++                            "${resolved.title} is an update or add-on. Install the game ${resolved.id} first",
++                        )
++                    }
++                    val extra = withContext(Dispatchers.IO) {
++                        ExtraContentInstaller(filesDir).install(resolved.id, staging!!, probe.contentId)
++                    }
++                    completed = true
++                    gameRepository.touchGame(resolved.id)
++                    jobStore.delete(jobId)
++                    ImportManager.update(ImportProgress.Installed(resolved.id, resolved.title))
++                    Log.i(TAG, "pkg ${extra.kind} installed id=${resolved.id} dir=${extra.directory.name}")
++                    notifyDone("${resolved.title} installed")
++                    staging?.deleteRecursively()
++                    return
++                }
++
+                 val dest = File(gamesDir, resolved.id)
+                 if (dest.exists()) {
+-                    if (GameInstallVerifier.canLaunch(filesDir, "games/${resolved.id}")) {
++                    // A game whose param.sfo was replaced by an add-on is repaired by installing it again.
++                    val damaged = ParamSfoReader.readGame(File(dest, "sce_sys/param.sfo")) == null
++                    if (!damaged && GameInstallVerifier.canLaunch(filesDir, "games/${resolved.id}")) {
+                         failInstall(InstallErrorCode.ALREADY_INSTALLED, "Game already installed")
+                     }
+                     dest.deleteRecursively()
+@@ -666,8 +690,8 @@ class ImportService : Service() {
+      *  - Pass 1: probe every PKG, validate each TITLE_ID matches [gameId], sum
+      *    sizes, single storage gate. Aborts before any extraction if any PKG is
+      *    for a different title.
+-     *  - Pass 2: extract each PKG to its own staging dir, overlay the files into
+-     *    the live game folder (overwriting), then rewrite install.manifest v2.
++     *  - Pass 2: extract each PKG to its own staging dir, move updates to
++     *    games/<id>-patch and add-ons to the addcont folder, then rewrite install.manifest v2.
+      *
+      * Reuses [isOpenFdSeekable], [copyPkgToLocalCache], [extractWithProgress],
+      * and the [passcodeWaiter]/[copyConfirmWaiter] gates from the single-PKG path.
+@@ -755,7 +779,7 @@ class ImportService : Service() {
+                 return
+             }
+ 
+-            // --- PASS 2: extract + overlay each PKG in order ---
++            // --- PASS 2: extract and install each PKG in order ---
+             for ((index, pair) in probed.withIndex()) {
+                 val (uriString, probe) = pair
+                 coroutineContext.ensureActive()
+@@ -836,12 +860,10 @@ class ImportService : Service() {
+                     ),
+                 )
+ 
+-                contentImporter.overlayStaging(
+-                    gameId = gameId,
+-                    stagingDir = staging,
+-                    contentId = probe.contentId,
+-                    sourceUri = uriString,
+-                )
++                val extra = withContext(Dispatchers.IO) {
++                    ExtraContentInstaller(filesDir).install(gameId, staging, probe.contentId)
++                }
++                Log.i(TAG, "pkg batch ${extra.kind} dir=${extra.directory.name} bytes=${extra.bytes}")
+                 overlays += OverlayRecord(probe.contentId, uriString, System.currentTimeMillis())
+ 
+                 if (!usedPasscode.isNullOrBlank() &&
+diff --git a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ContentImporter.kt b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ContentImporter.kt
+index e99b750..437112e 100644
+--- a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ContentImporter.kt
++++ b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ContentImporter.kt
+@@ -34,11 +34,6 @@ data class ContentImportResult(
+     val sha256: String,
+ )
+ 
+-data class OverlayResult(
+-    val filesMerged: Int,
+-    val bytesMerged: Long,
+-)
+-
+ data class ContentTreeEntry(
+     val relativePath: String,
+     val sourceUri: String,
+@@ -317,44 +312,6 @@ class ContentImporter(
+         return copyUri(request.sourceUri, payload, digest)
+     }
+ 
+-    /**
+-     * Merge [stagingDir] into the existing games/<gameId>/ folder, overwriting files.
+-     * Does NOT delete the destination tree and does NOT require eboot.bin in staging
+-     * (update/DLC PKGs may omit it). The destination must already exist (base game
+-     * installed).
+-     */
+-    suspend fun overlayStaging(
+-        gameId: String,
+-        stagingDir: File,
+-        contentId: String?,
+-        sourceUri: String,
+-    ): OverlayResult = withContext(Dispatchers.IO) {
+-        validateGameId(gameId)
+-        val gamesDir = File(filesDir, "games").canonicalFile
+-        val dest = File(gamesDir, gameId).canonicalFile
+-        val staging = stagingDir.canonicalFile
+-        requireInside(gamesDir, dest)
+-        requireInside(gamesDir, staging)
+-        if (!dest.isDirectory) {
+-            throw ContentImportException(RuntimeErrorCode.CONTENT_INVALID, "Base game not installed")
+-        }
+-
+-        var files = 0
+-        var bytes = 0L
+-        staging.walkTopDown().forEach { file ->
+-            if (!file.isFile) return@forEach
+-            val rel = file.relativeTo(staging).path
+-            val target = File(dest, rel).canonicalFile
+-            requireInside(dest, target)
+-            target.parentFile?.mkdirs()
+-            coroutineContext.ensureActive()
+-            file.copyTo(target, overwrite = true)
+-            files++
+-            bytes += file.length()
+-        }
+-        OverlayResult(files, bytes)
+-    }
+-
+     private suspend fun copyUri(
+         sourceUri: String,
+         payload: File,
+diff --git a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ExtraContent.kt b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ExtraContent.kt
+new file mode 100644
+index 0000000..9b514c0
+--- /dev/null
++++ b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ExtraContent.kt
+@@ -0,0 +1,129 @@
++package com.bachatas4.android.data
++
++import com.bachatas4.android.model.RuntimeErrorCode
++import java.io.File
++import java.io.IOException
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption.REPLACE_EXISTING
++
++enum class ContentKind {
++    GAME,
++    PATCH,
++    ADDON,
++    ;
++
++    companion object {
++        /** param.sfo CATEGORY: `ac` is additional content, `gp*` a patch, `gd*` a game. */
++        fun of(sfo: ParamSfoMetadata?): ContentKind {
++            val category = sfo?.category?.trim()?.lowercase().orEmpty()
++            return when {
++                category.startsWith("ac") || category.startsWith("al") -> ADDON
++                category.startsWith("gp") -> PATCH
++                else -> GAME
++            }
++        }
++    }
++}
++
++/**
++ * Where updates and add-ons live. Both stay out of `games/<id>`: the emulator reads the title,
++ * version and attributes of the game from its param.sfo, and an update or add-on brings its own.
++ */
++object ExtraContentPaths {
++    const val PATCH_SUFFIX = "-patch"
++    private val COMPANION_SUFFIXES = listOf(PATCH_SUFFIX, "-UPDATE", "-mods")
++    private val LABEL = Regex("^[A-Z]{2}[0-9]{4}-([A-Z]{4}[0-9]{5})_[0-9]{2}-([A-Z0-9]{16})$")
++
++    /** Folders the emulator layers over a game. They are not games of their own. */
++    fun isCompanionFolder(name: String): Boolean = COMPANION_SUFFIXES.any { name.endsWith(it) }
++
++    fun patchDir(filesDir: File, gameId: String): File = File(filesDir, "games/$gameId$PATCH_SUFFIX")
++
++    /** Default add-on folder of the emulator, whose HOME is `runtime-home`. */
++    fun addonsDir(filesDir: File, gameId: String): File =
++        File(filesDir, "runtime-home/.local/share/shadPS4/addcont/$gameId")
++
++    /** Entitlement label of an add-on, the last part of its content id. */
++    fun addonLabel(contentId: String?): String? =
++        contentId?.trim()?.let { LABEL.matchEntire(it) }?.groupValues?.get(2)
++
++    fun titleId(contentId: String?): String? =
++        contentId?.trim()?.let { LABEL.matchEntire(it) }?.groupValues?.get(1)
++}
++
++data class ExtraContentResult(
++    val kind: ContentKind,
++    val directory: File,
++    val bytes: Long,
++)
++
++/** Moves an extracted update or add-on to its own folder. Never writes to `games/<id>`. */
++class ExtraContentInstaller(private val filesDir: File) {
++    fun install(gameId: String, stagingDir: File, contentId: String?): ExtraContentResult {
++        if (!gameId.matches(Regex("[A-Za-z0-9._-]+")) || gameId.startsWith(".")) {
++            invalid("Invalid game id")
++        }
++        val gamesDir = File(filesDir, "games").canonicalFile
++        val staging = stagingDir.canonicalFile
++        if (staging.parentFile != gamesDir) invalid("Staging directory is outside the games folder")
++        if (!File(gamesDir, gameId).isDirectory) invalid("Base game not installed")
++
++        val sfoFile = File(staging, "sce_sys/param.sfo")
++        if (!sfoFile.isFile) invalid("Package has no param.sfo")
++        val sfo = ParamSfoReader.parse(sfoFile.readBytes())
++        if (!sfo.titleId.isNullOrBlank() && !sfo.titleId.equals(gameId, ignoreCase = true)) {
++            invalid("Package is for ${sfo.titleId}, not $gameId")
++        }
++        val bytes = staging.walkTopDown().filter { it.isFile }.sumOf { it.length() }
++
++        return when (val kind = ContentKind.of(sfo)) {
++            ContentKind.GAME -> invalid("Package is a full game, not an update or add-on")
++            ContentKind.PATCH -> {
++                // Kept file by file, so that a small patch can follow a cumulative update.
++                val target = ExtraContentPaths.patchDir(filesDir, gameId)
++                merge(staging, target)
++                ExtraContentResult(kind, target, bytes)
++            }
++            ContentKind.ADDON -> {
++                val label = ExtraContentPaths.addonLabel(contentId)
++                    ?: ExtraContentPaths.addonLabel(sfo.contentId)
++                    ?: invalid("Add-on has no valid content id")
++                val target = File(ExtraContentPaths.addonsDir(filesDir, gameId), label)
++                replace(staging, target)
++                ExtraContentResult(kind, target, bytes)
++            }
++        }
++    }
++
++    private fun merge(staging: File, target: File) {
++        if (!target.exists()) {
++            replace(staging, target)
++            return
++        }
++        staging.walkTopDown().filter { it.isFile }.toList().forEach { file ->
++            val destination = File(target, file.relativeTo(staging).path)
++            destination.parentFile?.mkdirs()
++            Files.move(file.toPath(), destination.toPath(), REPLACE_EXISTING)
++        }
++    }
++
++    /** The old folder is kept until the new one is in place. */
++    private fun replace(staging: File, target: File) {
++        target.parentFile?.mkdirs()
++        // Not next to the target: the emulator lists every folder there as an add-on. Leftovers of an
++        // interrupted install are swept with the other `.import-` folders.
++        val old = File(filesDir, "games/.import-old-${target.name}")
++        old.deleteRecursively()
++        if (target.exists()) Files.move(target.toPath(), old.toPath())
++        try {
++            Files.move(staging.toPath(), target.toPath())
++        } catch (e: IOException) {
++            if (old.exists()) Files.move(old.toPath(), target.toPath())
++            throw e
++        }
++        old.deleteRecursively()
++    }
++
++    private fun invalid(message: String): Nothing =
++        throw ContentImportException(RuntimeErrorCode.CONTENT_INVALID, message)
++}
+diff --git a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/GameRepository.kt b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/GameRepository.kt
+index 46c300a..bf6c6cd 100644
+--- a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/GameRepository.kt
++++ b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/GameRepository.kt
+@@ -136,7 +136,7 @@ class GameRepository @Inject constructor(
+                 val entity = byId[id] ?: return@titlesToUpdate null
+                 val file = GameIconPaths.paramSfo(context.filesDir, entity.relativePath)
+                 if (!file.isFile) return@titlesToUpdate null
+-                runCatching { ParamSfoReader.parse(file.readBytes()).title }.getOrNull()
++                ParamSfoReader.readGame(file)?.title
+             },
+         )
+         updates.forEach { (id, title) -> gameDao.updateTitle(id, title) }
+@@ -147,15 +147,13 @@ class GameRepository @Inject constructor(
+     }
+ 
+     /**
+-     * Re-resolve metadata from on-disk param.sfo and bump importedAtMs after an
+-     * overlay install. No-op if the game row is missing.
++     * Re-resolve metadata from on-disk param.sfo and bump importedAtMs after an update
++     * or add-on was installed. No-op if the game row is missing.
+      */
+     suspend fun touchGame(gameId: String) {
+         val entity = gameDao.getById(gameId) ?: return
+         val sfoFile = GameIconPaths.paramSfo(context.filesDir, entity.relativePath)
+-        val sfo = if (sfoFile.isFile) {
+-            runCatching { ParamSfoReader.parse(sfoFile.readBytes()) }.getOrNull()
+-        } else null
++        val sfo = ParamSfoReader.readGame(sfoFile)
+         gameDao.updateMetadata(
+             id = gameId,
+             title = sfo?.title?.takeIf { it.isNotBlank() } ?: entity.title,
+@@ -171,6 +169,10 @@ class GameRepository @Inject constructor(
+         val ownedPath = context.filesDir.resolve(game.relativePath).canonicalFile
+         require(ownedPath.toPath().startsWith(gamesRoot.toPath())) { "Game path escapes app-owned storage" }
+         if (ownedPath.exists() && !ownedPath.deleteRecursively()) return false
++        if (File(gamesRoot, id).canonicalFile == ownedPath) {
++            ExtraContentPaths.patchDir(context.filesDir, id).deleteRecursively()
++            ExtraContentPaths.addonsDir(context.filesDir, id).deleteRecursively()
++        }
+         return gameDao.deleteById(id) > 0
+     }
+ }
+diff --git a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/LibrarySync.kt b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/LibrarySync.kt
+index 8c81a73..6c211b7 100644
+--- a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/LibrarySync.kt
++++ b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/LibrarySync.kt
+@@ -45,6 +45,10 @@ object LibrarySync {
+                 continue
+             }
+             if (name.startsWith(".")) continue
++            if (ExtraContentPaths.isCompanionFolder(name)) {
++                if (name in dbIds) drop.add(name)
++                continue
++            }
+ 
+             val verify = GameInstallVerifier.verifyTreeForRegistration(folder, name)
+             if (verify is GameInstallVerifier.VerifyResult.Fail) {
+@@ -59,11 +63,7 @@ object LibrarySync {
+ 
+             if (name !in dbIds) {
+                 val sfoFile = File(folder, "sce_sys/param.sfo")
+-                val sfo = if (sfoFile.isFile) {
+-                    runCatching { ParamSfoReader.parse(sfoFile.readBytes()) }.getOrNull()
+-                } else {
+-                    null
+-                }
++                val sfo = ParamSfoReader.readGame(sfoFile)
+                 val resolved = GameMetadataResolver.resolve(folderName = name, sfo = sfo)
+                 inserts.add(
+                     LibraryInsert(
+diff --git a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ParamSfoReader.kt b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ParamSfoReader.kt
+index 4aebf4b..ceb644f 100644
+--- a/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ParamSfoReader.kt
++++ b/android/BachataS4/core/data/src/main/kotlin/com/bachatas4/android/data/ParamSfoReader.kt
+@@ -1,5 +1,6 @@
+ package com.bachatas4.android.data
+ 
++import java.io.File
+ import java.nio.ByteBuffer
+ import java.nio.ByteOrder
+ 
+@@ -8,6 +9,8 @@ data class ParamSfoMetadata(
+     val titleId: String?,
+     val subtitle: String? = null,
+     val detail: String? = null,
++    val category: String? = null,
++    val contentId: String? = null,
+ )
+ 
+ /**
+@@ -31,6 +34,16 @@ object ParamSfoReader {
+         }
+     }
+ 
++    /**
++     * Metadata of the game in [file], or null when it is missing or belongs to an add-on. Versions
++     * up to 0.1.8 extracted add-ons over the game, which left the add-on's param.sfo in its place.
++     */
++    fun readGame(file: File): ParamSfoMetadata? {
++        if (!file.isFile) return null
++        val sfo = runCatching { parse(file.readBytes()) }.getOrNull()
++        return sfo?.takeIf { ContentKind.of(it) != ContentKind.ADDON }
++    }
++
+     private fun parseOrThrow(bytes: ByteArray): ParamSfoMetadata {
+         val buf = ByteBuffer.wrap(bytes)
+         buf.order(ByteOrder.BIG_ENDIAN)
+@@ -48,6 +61,8 @@ object ParamSfoReader {
+         var titleId: String? = null
+         var subtitle: String? = null
+         var detail: String? = null
++        var category: String? = null
++        var contentId: String? = null
+         for (i in 0 until count) {
+             val entryPos = HEADER_SIZE + i * INDEX_ENTRY_SIZE
+             if (entryPos + INDEX_ENTRY_SIZE > bytes.size) return ParamSfoMetadata(null, null)
+@@ -66,9 +81,18 @@ object ParamSfoReader {
+                 "TITLE_ID" -> titleId = value.ifBlank { null }
+                 "SUBTITLE" -> subtitle = value.ifBlank { null }
+                 "DETAIL" -> detail = value.ifBlank { null }
++                "CATEGORY" -> category = value.ifBlank { null }
++                "CONTENT_ID" -> contentId = value.ifBlank { null }
+             }
+         }
+-        return ParamSfoMetadata(title = title, titleId = titleId, subtitle = subtitle, detail = detail)
++        return ParamSfoMetadata(
++            title = title,
++            titleId = titleId,
++            subtitle = subtitle,
++            detail = detail,
++            category = category,
++            contentId = contentId,
++        )
+     }
+ 
+     private fun readCString(bytes: ByteArray, start: Int, maxLen: Int = Int.MAX_VALUE): String? {
+diff --git a/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ContentImporterTest.kt b/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ContentImporterTest.kt
+index c43e803..ce3b545 100644
+--- a/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ContentImporterTest.kt
++++ b/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ContentImporterTest.kt
+@@ -293,71 +293,6 @@ class ContentImporterTest {
+         assertEquals(0L, progressEvents[1].second)
+     }
+ 
+-    @Test
+-    fun overlayStagingMergesFilesIntoExistingGame() = runTest {
+-        // Base game pre-installed.
+-        val dest = File(temporaryFolder.root, "games/CUSA07023").apply { mkdirs() }
+-        File(dest, "eboot.bin").writeText("base-eboot")
+-        File(dest, "sce_sys").mkdirs()
+-        File(dest, "sce_sys/param.sfo").writeText("base-sfo")
+-
+-        // Staging tree from an update PKG (no eboot; overwrites param.sfo; adds a file).
+-        val staging = File(temporaryFolder.root, "games/.import-batch-1").apply { mkdirs() }
+-        File(staging, "sce_sys").mkdirs()
+-        File(staging, "sce_sys/param.sfo").writeText("updated-sfo")
+-        File(staging, "patch.dat").writeText("patch-data")
+-
+-        val result = importerFor(ByteArray(0)).overlayStaging(
+-            gameId = "CUSA07023",
+-            stagingDir = staging,
+-            contentId = "EP9000-CUSA07023_00-UPDT",
+-            sourceUri = "content://upd",
+-        )
+-
+-        assertEquals(2, result.filesMerged)
+-        // Overwritten file:
+-        assertEquals("updated-sfo", File(dest, "sce_sys/param.sfo").readText())
+-        // Added file:
+-        assertEquals("patch-data", File(dest, "patch.dat").readText())
+-        // Base eboot preserved (staging had none):
+-        assertEquals("base-eboot", File(dest, "eboot.bin").readText())
+-    }
+-
+-    @Test
+-    fun overlayStagingFailsWhenBaseGameMissing() = runTest {
+-        val staging = File(temporaryFolder.root, "games/.import-batch-2").apply { mkdirs() }
+-        File(staging, "sce_sys").mkdirs()
+-        File(staging, "sce_sys/param.sfo").writeText("sfo")
+-
+-        val error = assertImportException {
+-            importerFor(ByteArray(0)).overlayStaging(
+-                gameId = "CUSA99999",
+-                stagingDir = staging,
+-                contentId = null,
+-                sourceUri = "content://x",
+-            )
+-        }
+-        assertEquals(RuntimeErrorCode.CONTENT_INVALID, error.code)
+-    }
+-
+-    @Test
+-    fun overlayStagingRejectsEscapingStagingDir() = runTest {
+-        val dest = File(temporaryFolder.root, "games/CUSA07023").apply { mkdirs() }
+-        File(dest, "eboot.bin").writeText("x")
+-        // Staging dir lives OUTSIDE gamesDir → requireInside(gamesDir, staging) trips.
+-        val outside = File(temporaryFolder.root, "outside").apply { mkdirs() }
+-        File(outside, "x.txt").writeText("x")
+-        val error = assertImportException {
+-            importerFor(ByteArray(0)).overlayStaging(
+-                gameId = "CUSA07023",
+-                stagingDir = outside,
+-                contentId = null,
+-                sourceUri = "content://x",
+-            )
+-        }
+-        assertEquals(RuntimeErrorCode.CONTENT_INVALID, error.code)
+-    }
+-
+     private fun importerFor(bytes: ByteArray): ContentImporter =
+         ContentImporter(
+             filesDir = temporaryFolder.root,
+diff --git a/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ExtraContentInstallerTest.kt b/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ExtraContentInstallerTest.kt
+new file mode 100644
+index 0000000..e45bba2
+--- /dev/null
++++ b/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/ExtraContentInstallerTest.kt
+@@ -0,0 +1,103 @@
++package com.bachatas4.android.data
++
++import java.io.File
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++
++class ExtraContentInstallerTest {
++    @get:Rule
++    val temporaryFolder = TemporaryFolder()
++
++    private val root get() = temporaryFolder.root
++    private val game get() = File(root, "games/CUSA01073")
++    private val installer get() = ExtraContentInstaller(root)
++
++    @Before
++    fun installBaseGame() {
++        tree(game, "gd", "Ratchet & Clank", "eboot.bin" to "base")
++    }
++
++    private fun tree(dir: File, category: String, title: String, vararg files: Pair<String, String>, id: String = "CUSA01073"): File {
++        File(dir, "sce_sys").mkdirs()
++        File(dir, "sce_sys/param.sfo").writeBytes(
++            buildMinimalSfo(mapOf("CATEGORY" to category, "TITLE" to title, "TITLE_ID" to id)),
++        )
++        files.forEach { (path, text) -> File(dir, path).apply { parentFile!!.mkdirs() }.writeText(text) }
++        return dir
++    }
++
++    private fun staging(name: String) = File(root, "games/.import-batch-$name")
++    private fun baseTitle() = ParamSfoReader.readGame(File(game, "sce_sys/param.sfo"))?.title
++
++    @Test
++    fun addonGoesToItsOwnFolderAndLeavesTheGameAlone() {
++        val pkg = tree(staging("a"), "ac", "The Bouncer Weapon", "data.psarc" to "dlc", "eboot.bin" to "dlc")
++        val result = installer.install("CUSA01073", pkg, "UP9000-CUSA01073_00-RCBOUNCERWEAPON0")
++        assertEquals(ContentKind.ADDON, result.kind)
++        val expected = File(root, "runtime-home/.local/share/shadPS4/addcont/CUSA01073/RCBOUNCERWEAPON0")
++        assertEquals(expected, result.directory)
++        assertEquals("dlc", File(expected, "data.psarc").readText())
++        assertEquals("Ratchet & Clank", baseTitle())
++        assertEquals("base", File(game, "eboot.bin").readText())
++        assertFalse(File(game, "data.psarc").exists())
++        assertFalse(pkg.exists())
++    }
++
++    @Test
++    fun reinstalledAddonReplacesTheOldFiles() {
++        val id = "UP9000-CUSA01073_00-RCBOUNCERWEAPON0"
++        installer.install("CUSA01073", tree(staging("a"), "ac", "B", "old.dat" to "1"), id)
++        val dir = installer.install("CUSA01073", tree(staging("b"), "ac", "B", "new.dat" to "2"), id).directory
++        assertFalse(File(dir, "old.dat").exists())
++        assertEquals("2", File(dir, "new.dat").readText())
++        assertEquals(1, dir.parentFile!!.list()!!.size)
++        assertEquals(listOf("CUSA01073"), File(root, "games").list()!!.toList())
++    }
++
++    @Test
++    fun patchesAreLayeredInTheirOwnFolder() {
++        val id = "UP9000-CUSA01073_00-RATCHETCLANK0000"
++        installer.install("CUSA01073", tree(staging("a"), "gp", "P1", "eboot.bin" to "v1", "x.dat" to "x"), id)
++        val dir = installer.install("CUSA01073", tree(staging("b"), "gp", "P2", "eboot.bin" to "v2"), id).directory
++        assertEquals("CUSA01073-patch", dir.name)
++        assertEquals("v2", File(dir, "eboot.bin").readText())
++        assertEquals("x", File(dir, "x.dat").readText())
++        assertEquals("base", File(game, "eboot.bin").readText())
++        assertEquals("Ratchet & Clank", baseTitle())
++    }
++
++    @Test
++    fun rejectsWhatDoesNotBelong() {
++        val id = "UP9000-CUSA01073_00-RCBOUNCERWEAPON0"
++        val cases = listOf(
++            tree(staging("game"), "gd", "Full game") to id,
++            tree(staging("other"), "ac", "Other", id = "CUSA99999") to id,
++            tree(staging("label"), "ac", "Bad label") to "UP9000-CUSA01073_00-../../../../etc0",
++            tree(File(root, "outside"), "ac", "Outside") to id,
++            staging("empty").apply { mkdirs() } to id,
++        )
++        cases.forEach { (dir, contentId) ->
++            assertThrows(dir.name, ContentImportException::class.java) {
++                installer.install("CUSA01073", dir, contentId)
++            }
++        }
++        assertThrows(ContentImportException::class.java) {
++            installer.install("CUSA55555", tree(staging("nobase"), "ac", "No base", id = "CUSA55555"), id)
++        }
++        assertFalse(File(root, "runtime-home").exists())
++    }
++
++    @Test
++    fun addonMetadataIsNeverReadAsTheGame() {
++        val damaged = tree(File(root, "games/CUSA00001"), "ac", "The Bouncer Weapon")
++        assertNull(ParamSfoReader.readGame(File(damaged, "sce_sys/param.sfo")))
++        assertTrue(ParamSfoReader.readGame(File(game, "sce_sys/param.sfo")) != null)
++    }
++}
+diff --git a/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/LibrarySyncTest.kt b/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/LibrarySyncTest.kt
+index 97a1c6f..886c1c0 100644
+--- a/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/LibrarySyncTest.kt
++++ b/android/BachataS4/core/data/src/test/kotlin/com/bachatas4/android/data/LibrarySyncTest.kt
+@@ -44,4 +44,30 @@ class LibrarySyncTest {
+         val plan = LibrarySync.planSync(games, emptySet(), importBusy = false, filesDir = root)
+         assertTrue(plan.stagingDirsToDelete.any { it.name == ".import-x" })
+     }
++
++    @Test
++    fun patchFolderIsNotListedAsAGame() {
++        val root = temporaryFolder.root
++        val patch = File(root, "games/CUSA01073-patch").apply { mkdirs() }
++        File(patch, "sce_sys").mkdirs()
++        File(patch, "sce_sys/param.sfo")
++            .writeBytes(buildMinimalSfo(mapOf("CATEGORY" to "gp", "TITLE" to "T", "TITLE_ID" to "CUSA01073")))
++        File(patch, "eboot.bin").writeBytes(byteArrayOf(1))
++        val plan = LibrarySync.planSync(File(root, "games"), setOf("CUSA01073-patch"), false, filesDir = root)
++        assertTrue(plan.inserts.isEmpty())
++        assertEquals(listOf("CUSA01073-patch"), plan.dbIdsToDrop)
++    }
++
++    @Test
++    fun gameDamagedByAnAddonIsNotNamedAfterIt() {
++        val root = temporaryFolder.root
++        val game = File(root, "games/CUSA01073").apply { mkdirs() }
++        File(game, "sce_sys").mkdirs()
++        File(game, "sce_sys/param.sfo")
++            .writeBytes(buildMinimalSfo(mapOf("CATEGORY" to "ac", "TITLE" to "The Bouncer", "TITLE_ID" to "CUSA01073")))
++        File(game, "eboot.bin").writeBytes(byteArrayOf(1))
++        val plan = LibrarySync.planSync(File(root, "games"), emptySet(), false, filesDir = root)
++        assertEquals("CUSA01073", plan.inserts.single().title)
++        assertEquals("CUSA01073", plan.inserts.single().id)
++    }
+ }

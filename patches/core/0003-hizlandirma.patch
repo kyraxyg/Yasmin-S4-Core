@@ -1,0 +1,554 @@
+From 1e7403fc4abc52bc03d5b5b4f9272d25c31a45d9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:09:09 +0000
+Subject: [PATCH] Keep the driver's pipeline cache between runs, look up HLE
+ calls without a lock
+
+The driver cache is saved every 20 seconds and on exit, per game, and is only loaded back
+for the same driver and with a matching checksum.
+
+HLE calls took a shared mutex and copied a shared_ptr each time. Published host ranges are
+now sorted and searched by address.
+---
+ CMakeLists.txt                                |  2 +
+ .../tests/pad-read-auto-open-source.test.mjs  |  2 +-
+ src/core/guest_cpu/fex_hle_bridge.cpp         | 15 ++--
+ src/core/guest_cpu/hle_call_adapter.cpp       |  8 +-
+ src/core/guest_cpu/hle_call_adapter.h         | 18 ++++
+ .../renderer_vulkan/pipeline_cache_file.cpp   | 87 ++++++++++++++++++
+ .../renderer_vulkan/pipeline_cache_file.h     | 35 ++++++++
+ .../renderer_vulkan/vk_pipeline_cache.cpp     | 90 +++++++++++++++++--
+ .../renderer_vulkan/vk_pipeline_cache.h       | 13 +++
+ tests/CMakeLists.txt                          | 12 +++
+ tests/video_core/test_pipeline_cache_file.cpp | 48 ++++++++++
+ 11 files changed, 315 insertions(+), 15 deletions(-)
+ create mode 100644 src/video_core/renderer_vulkan/pipeline_cache_file.cpp
+ create mode 100644 src/video_core/renderer_vulkan/pipeline_cache_file.h
+ create mode 100644 tests/video_core/test_pipeline_cache_file.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d64b3e5..1d4edf8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1161,6 +1161,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+                src/video_core/renderer_vulkan/vk_instance.h
+                src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+                src/video_core/renderer_vulkan/vk_master_semaphore.h
++               src/video_core/renderer_vulkan/pipeline_cache_file.cpp
++               src/video_core/renderer_vulkan/pipeline_cache_file.h
+                src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+                src/video_core/renderer_vulkan/vk_pipeline_cache.h
+                src/video_core/renderer_vulkan/vk_pipeline_common.cpp
+diff --git a/runtime/tests/pad-read-auto-open-source.test.mjs b/runtime/tests/pad-read-auto-open-source.test.mjs
+index 1717d7a..e95a8ce 100644
+--- a/runtime/tests/pad-read-auto-open-source.test.mjs
++++ b/runtime/tests/pad-read-auto-open-source.test.mjs
+@@ -27,7 +27,7 @@ test("scePadReadState auto-opens a missing handle instead of silent INVALID_HAND
+   const fn = section(
+     impl,
+     "int PS4_SYSV_ABI scePadReadState(",
+-    "int PS4_SYSV_ABI scePadReadStateExt()",
++    "int PS4_SYSV_ABI scePadReadStateExt(",
+   );
+   assert.match(fn, /EnsurePadHandle\s*\(\s*handle\s*\)/);
+   assert.match(fn, /LOG_INFO\(Lib_Pad/);
+diff --git a/src/core/guest_cpu/fex_hle_bridge.cpp b/src/core/guest_cpu/fex_hle_bridge.cpp
+index 9362cb7..9c9ac6b 100644
+--- a/src/core/guest_cpu/fex_hle_bridge.cpp
++++ b/src/core/guest_cpu/fex_hle_bridge.cpp
+@@ -64,7 +64,7 @@ HleGuestBridge::HleGuestBridge(HleCallRegistry& registry_, RangeValidator valida
+       executable_query{executable_query_}, executable_query_context{executable_query_context_} {}
+ 
+ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
+-    const auto adapter = registry.Find(frame.operation);
++    const auto adapter = registry.Lookup(frame.operation);
+     if (adapter == nullptr) {
+         const HleCallFailure failure{ENOSYS, "unregistered HLE operation"};
+         Report(failure);
+@@ -149,7 +149,9 @@ bool HleGuestBridge::PublishHostRange(void* context, std::uintptr_t address, std
+     if (overlaps) {
+         return false;
+     }
+-    bridge->host_ranges.push_back(range);
++    // Sorted by address, so that validation can use a binary search.
++    bridge->host_ranges.insert(
++        std::ranges::upper_bound(bridge->host_ranges, range.begin, {}, &HostRange::begin), range);
+     return true;
+ }
+ 
+@@ -174,9 +176,12 @@ bool HleGuestBridge::ValidatePublishedHostRange(std::uintptr_t address, std::siz
+     }
+     const auto end = address + size;
+     std::shared_lock lock{host_range_mutex};
+-    return std::ranges::any_of(host_ranges, [&](const HostRange& range) {
+-        return range.begin <= address && end <= range.end && (!writable || range.writable);
+-    });
++    const auto next = std::ranges::upper_bound(host_ranges, address, {}, &HostRange::begin);
++    if (next == host_ranges.begin()) {
++        return false;
++    }
++    const HostRange& range = *std::prev(next);
++    return end <= range.end && (!writable || range.writable);
+ }
+ 
+ void HleGuestBridge::Report(const HleCallFailure& failure) const {
+diff --git a/src/core/guest_cpu/hle_call_adapter.cpp b/src/core/guest_cpu/hle_call_adapter.cpp
+index 16afa6a..2b71138 100644
+--- a/src/core/guest_cpu/hle_call_adapter.cpp
++++ b/src/core/guest_cpu/hle_call_adapter.cpp
+@@ -14,11 +14,17 @@ namespace Core::GuestCpu {
+ std::shared_ptr<HleCallAdapter> HleCallRegistry::Register(std::shared_ptr<HleCallAdapter> adapter,
+                                                            std::string_view name) {
+     std::unique_lock lock{registry_mutex};
+-    if (adapter == nullptr || next_operation == 0) {
++    if (adapter == nullptr || next_operation == 0 || next_operation > ChunkCount * ChunkSize) {
+         return {};
+     }
+     adapter->AssignOperation(next_operation++, name);
+     adapters.emplace_back(adapter);
++    const u64 index = adapter->Operation() - 1;
++    if (index / ChunkSize == chunk_storage.size()) {
++        chunk_storage.push_back(std::make_unique<Chunk>());
++        chunks[index / ChunkSize].store(chunk_storage.back().get(), std::memory_order_release);
++    }
++    (*chunk_storage.back())[index % ChunkSize].store(adapter.get(), std::memory_order_release);
+     return adapter;
+ }
+ 
+diff --git a/src/core/guest_cpu/hle_call_adapter.h b/src/core/guest_cpu/hle_call_adapter.h
+index 0706aca..69969f8 100644
+--- a/src/core/guest_cpu/hle_call_adapter.h
++++ b/src/core/guest_cpu/hle_call_adapter.h
+@@ -4,6 +4,7 @@
+ #include "common/types.h"
+ #include "guest_cpu.h"
+ 
++#include <atomic>
+ #include <array>
+ #include <cerrno>
+ #include <cstddef>
+@@ -78,7 +79,24 @@ public:
+                                              std::string_view name);
+     [[nodiscard]] std::shared_ptr<HleCallAdapter> Find(u64 operation) const;
+ 
++    /// Lock-free Find for the call path. Adapters are never removed, so the pointer stays valid for
++    /// as long as the registry does.
++    [[nodiscard]] const HleCallAdapter* Lookup(u64 operation) const noexcept {
++        const u64 index = operation - 1; // Operation 0 wraps around and is rejected below
++        if (index >= ChunkCount * ChunkSize) {
++            return nullptr;
++        }
++        const auto* chunk = chunks[index / ChunkSize].load(std::memory_order_acquire);
++        return chunk ? (*chunk)[index % ChunkSize].load(std::memory_order_acquire) : nullptr;
++    }
++
+ private:
++    static constexpr u64 ChunkSize = 1024;
++    static constexpr u64 ChunkCount = 256;
++    using Chunk = std::array<std::atomic<const HleCallAdapter*>, ChunkSize>;
++
++    std::array<std::atomic<Chunk*>, ChunkCount> chunks{};
++    std::vector<std::unique_ptr<Chunk>> chunk_storage;
+     mutable std::shared_mutex registry_mutex;
+     u64 next_operation{1};
+     std::vector<std::shared_ptr<HleCallAdapter>> adapters;
+diff --git a/src/video_core/renderer_vulkan/pipeline_cache_file.cpp b/src/video_core/renderer_vulkan/pipeline_cache_file.cpp
+new file mode 100644
+index 0000000..7149767
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/pipeline_cache_file.cpp
+@@ -0,0 +1,87 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <cstring>
++#include <fstream>
++#include <system_error>
++#include <type_traits>
++#include <xxhash.h>
++
++#include "video_core/renderer_vulkan/pipeline_cache_file.h"
++
++namespace Vulkan {
++
++namespace {
++
++constexpr u32 FileMagic = 0x43505659; // YVPC
++constexpr u32 FileVersion = 1;
++constexpr u64 MaxDataSize = 512ULL << 20;
++
++struct FileHeader {
++    u32 magic;
++    u32 version;
++    PipelineCacheOwner owner;
++    u32 reserved;
++    u64 size;
++    u64 hash;
++};
++static_assert(sizeof(FileHeader) == 56 && std::is_trivially_copyable_v<FileHeader>);
++
++} // namespace
++
++std::optional<std::vector<u8>> LoadPipelineCacheFile(const std::filesystem::path& path,
++                                                     const PipelineCacheOwner& owner) {
++    std::ifstream file{path, std::ios::binary | std::ios::ate};
++    if (!file) {
++        return std::nullopt;
++    }
++    const auto file_size = static_cast<u64>(file.tellg());
++    FileHeader header{};
++    if (file_size < sizeof(header) || !file.seekg(0) ||
++        !file.read(reinterpret_cast<char*>(&header), sizeof(header))) {
++        return std::nullopt;
++    }
++    if (header.magic != FileMagic || header.version != FileVersion || header.owner != owner ||
++        header.size == 0 || header.size > MaxDataSize ||
++        header.size != file_size - sizeof(header)) {
++        return std::nullopt;
++    }
++    std::vector<u8> data(header.size);
++    if (!file.read(reinterpret_cast<char*>(data.data()), data.size()) ||
++        XXH3_64bits(data.data(), data.size()) != header.hash) {
++        return std::nullopt;
++    }
++    return data;
++}
++
++bool SavePipelineCacheFile(const std::filesystem::path& path, const PipelineCacheOwner& owner,
++                           std::span<const u8> data) {
++    if (data.empty() || data.size() > MaxDataSize) {
++        return false;
++    }
++    const FileHeader header{
++        .magic = FileMagic,
++        .version = FileVersion,
++        .owner = owner,
++        .reserved = 0,
++        .size = data.size(),
++        .hash = XXH3_64bits(data.data(), data.size()),
++    };
++    auto temporary = path;
++    temporary += ".tmp";
++    std::error_code ec;
++    {
++        std::ofstream file{temporary, std::ios::binary | std::ios::trunc};
++        file.write(reinterpret_cast<const char*>(&header), sizeof(header));
++        file.write(reinterpret_cast<const char*>(data.data()), data.size());
++        file.close();
++        if (!file) {
++            std::filesystem::remove(temporary, ec);
++            return false;
++        }
++    }
++    std::filesystem::rename(temporary, path, ec);
++    return !ec;
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/pipeline_cache_file.h b/src/video_core/renderer_vulkan/pipeline_cache_file.h
+new file mode 100644
+index 0000000..2f4ca7e
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/pipeline_cache_file.h
+@@ -0,0 +1,35 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <filesystem>
++#include <optional>
++#include <span>
++#include <vector>
++
++#include "common/types.h"
++
++namespace Vulkan {
++
++/// Identifies the driver that wrote the data. Any change discards the file.
++struct PipelineCacheOwner {
++    u32 vendor_id;
++    u32 device_id;
++    u32 driver_version;
++    std::array<u8, 16> uuid;
++
++    bool operator==(const PipelineCacheOwner&) const = default;
++};
++
++/// Returns the driver's pipeline cache data, or nothing when the file is missing, damaged, or
++/// written by another driver. Drivers are not required to survive damaged data.
++std::optional<std::vector<u8>> LoadPipelineCacheFile(const std::filesystem::path& path,
++                                                     const PipelineCacheOwner& owner);
++
++/// Replaces the file in one step, so that a killed process leaves the previous one intact.
++bool SavePipelineCacheFile(const std::filesystem::path& path, const PipelineCacheOwner& owner,
++                           std::span<const u8> data);
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 55c2c3d..1a2c39a 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -1,12 +1,19 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
+ #include <exception>
++#include <mutex>
+ #include <ranges>
+ 
++#include "common/elf_info.h"
+ #include "common/hash.h"
+ #include "common/io_file.h"
+ #include "common/path_util.h"
++#include "common/thread.h"
+ #include "core/debug_state.h"
+ #include "core/emulator_settings.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv.h"
+@@ -331,13 +338,79 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+     }
+     WarmUp();
+ 
+-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+-               vk::to_string(cache_result));
++    OpenDriverCache();
++}
++
++PipelineCache::~PipelineCache() {
++    if (driver_cache_thread.joinable()) {
++        driver_cache_thread.request_stop();
++        driver_cache_thread.join();
++        SaveDriverCache();
++    }
++}
++
++// Keeps the driver's compiled pipelines between runs. Unlike WarmUp() it stores no guest state: the
++// game still requests every pipeline itself, the driver just does not compile it a second time.
++void PipelineCache::OpenDriverCache() {
++    const auto props = instance.GetPhysicalDevice().getProperties();
++    driver_cache_owner = {
++        .vendor_id = props.vendorID,
++        .device_id = props.deviceID,
++        .driver_version = props.driverVersion,
++        .uuid = {},
++    };
++    std::ranges::copy(props.pipelineCacheUUID, driver_cache_owner.uuid.begin());
++
++    const std::string serial{Common::ElfInfo::Instance().GameSerial()};
++    const bool persistent = !serial.empty() && !std::getenv("YASMIN_NO_DRIVER_CACHE");
++    std::vector<u8> data;
++    if (persistent) {
++        driver_cache_path =
++            Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / (serial + ".driver.bin");
++        data = LoadPipelineCacheFile(driver_cache_path, driver_cache_owner).value_or(data);
++        LOG_INFO(Render_Vulkan, "Driver pipeline cache: {} KiB loaded", data.size() / 1024);
++    }
++    auto [result, cache] = instance.GetDevice().createPipelineCacheUnique(
++        {.initialDataSize = data.size(), .pInitialData = data.data()});
++    if (result != vk::Result::eSuccess && !data.empty()) {
++        auto [retry_result, retry_cache] = instance.GetDevice().createPipelineCacheUnique({});
++        result = retry_result;
++        cache = std::move(retry_cache);
++    }
++    ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
++               vk::to_string(result));
+     pipeline_cache = std::move(cache);
++    if (!persistent) {
++        return;
++    }
++
++    // Android may kill the process at any time, so do not leave saving to the destructor.
++    driver_cache_thread = std::jthread{[this](std::stop_token stop) {
++        Common::SetCurrentThreadName("shadPS4:DriverCache");
++        std::mutex mutex;
++        std::condition_variable_any wake;
++        std::unique_lock lock{mutex};
++        while (!stop.stop_requested()) {
++            wake.wait_for(lock, stop, std::chrono::seconds{20}, [] { return false; });
++            if (!stop.stop_requested()) {
++                SaveDriverCache();
++            }
++        }
++    }};
+ }
+ 
+-PipelineCache::~PipelineCache() = default;
++void PipelineCache::SaveDriverCache() {
++    const u32 pending = driver_cache_pending.exchange(0);
++    if (pending == 0) {
++        return;
++    }
++    const auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
++    if (result != vk::Result::eSuccess ||
++        !SavePipelineCacheFile(driver_cache_path, driver_cache_owner, data)) {
++        LOG_WARNING(Render_Vulkan, "Driver pipeline cache was not saved");
++        driver_cache_pending += pending;
++    }
++}
+ 
+ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+     if (!RefreshGraphicsKey()) {
+@@ -358,8 +431,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+             }
+             if (const auto* fs = infos[u32(Shader::LogicalStage::Fragment)]) {
+                 LOG_INFO(Render_Vulkan, "Pipeline {:#x} resources fs buf={} img={} samp={}",
+-                         pipeline_hash, fs->buffers.size(), fs->images.size(),
+-                         fs->samplers.size());
++                         pipeline_hash, fs->buffers.size(), fs->images.size(), fs->samplers.size());
+             }
+             it.value() = std::make_unique<GraphicsPipeline>(
+                 instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
+@@ -374,6 +446,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+ 
+         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
+         ++num_new_pipelines;
++        ++driver_cache_pending;
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
+@@ -403,6 +476,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+                                                        modules[0], sdata, false);
+         RegisterPipelineData(compute_key, sdata);
+         ++num_new_pipelines;
++        ++driver_cache_pending;
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+             auto& m = modules[0];
+@@ -664,8 +738,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     if (Shader::Backend::SPIRV::ShouldSplitFmaNoContraction(info.pgm_hash, info.stage) &&
+         EmulatorSettings.IsDumpShaders()) {
+         const auto scan = Shader::Backend::SPIRV::ScanSpirvFmaOps(spv);
+-        const bool survived = Shader::Backend::SPIRV::SplitFmaSurvivedBackend(scan) &&
+-                              scan.contraction_off > 0;
++        const bool survived =
++            Shader::Backend::SPIRV::SplitFmaSurvivedBackend(scan) && scan.contraction_off > 0;
+         using namespace Common::FS;
+         const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
+         if (!std::filesystem::exists(dump_dir)) {
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 7543972..e3ea5a3 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -3,11 +3,15 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <filesystem>
++#include <thread>
+ #include <variant>
+ #include <tsl/robin_map.h>
+ #include "shader_recompiler/profile.h"
+ #include "shader_recompiler/recompiler.h"
+ #include "shader_recompiler/specialization.h"
++#include "video_core/renderer_vulkan/pipeline_cache_file.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_resource_pool.h"
+@@ -96,6 +100,9 @@ public:
+     }
+ 
+ private:
++    void OpenDriverCache();
++    void SaveDriverCache();
++
+     bool RefreshGraphicsKey();
+     bool RefreshGraphicsStages();
+     bool RefreshComputeKey();
+@@ -133,10 +140,16 @@ private:
+     ComputePipelineKey compute_key{};
+     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+ 
++    std::filesystem::path driver_cache_path;
++    PipelineCacheOwner driver_cache_owner{};
++    std::atomic<u32> driver_cache_pending{}; // pipelines not in the saved file yet
++
+     // Only if Config::collectShadersForDebug()
+     tsl::robin_map<vk::ShaderModule,
+                    std::vector<std::variant<GraphicsPipelineKey, ComputePipelineKey>>>
+         module_related_pipelines;
++
++    std::jthread driver_cache_thread; // Last member: stops before the cache is destroyed
+ };
+ 
+ } // namespace Vulkan
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9f9cb12..d09b28d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -991,3 +991,15 @@ gtest_discover_tests(shadps4_content_info_test
+     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+     DISCOVERY_TIMEOUT 60
+ )
++
++add_executable(shadps4_pipeline_cache_file_test
++    ${CMAKE_SOURCE_DIR}/src/video_core/renderer_vulkan/pipeline_cache_file.cpp
++    video_core/test_pipeline_cache_file.cpp
++)
++target_include_directories(shadps4_pipeline_cache_file_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
++target_compile_features(shadps4_pipeline_cache_file_test PRIVATE cxx_std_23)
++target_link_libraries(shadps4_pipeline_cache_file_test PRIVATE GTest::gtest_main xxHash::xxhash)
++gtest_discover_tests(shadps4_pipeline_cache_file_test
++    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
++    DISCOVERY_TIMEOUT 60
++)
+diff --git a/tests/video_core/test_pipeline_cache_file.cpp b/tests/video_core/test_pipeline_cache_file.cpp
+new file mode 100644
+index 0000000..07a9c8e
+--- /dev/null
++++ b/tests/video_core/test_pipeline_cache_file.cpp
+@@ -0,0 +1,48 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <fstream>
++#include <gtest/gtest.h>
++
++#include "video_core/renderer_vulkan/pipeline_cache_file.h"
++
++using namespace Vulkan;
++
++TEST(PipelineCacheFileTest, OnlyIntactDataOfTheSameDriverIsLoaded) {
++    const auto path = std::filesystem::temp_directory_path() / "yasmin_pipeline_cache_test.bin";
++    std::filesystem::remove(path);
++    const PipelineCacheOwner owner{0x5143, 0x44050001, 7, {1, 2, 3}};
++    std::vector<u8> data(1000);
++    for (size_t i = 0; i < data.size(); ++i) {
++        data[i] = static_cast<u8>(i * 7);
++    }
++    EXPECT_FALSE(LoadPipelineCacheFile(path, owner));
++    EXPECT_FALSE(SavePipelineCacheFile(path, owner, {}));
++    ASSERT_TRUE(SavePipelineCacheFile(path, owner, data));
++    EXPECT_EQ(LoadPipelineCacheFile(path, owner), data);
++
++    auto updated_driver = owner;
++    updated_driver.driver_version++;
++    EXPECT_FALSE(LoadPipelineCacheFile(path, updated_driver));
++
++    std::ifstream in{path, std::ios::binary};
++    const std::vector<char> bytes{std::istreambuf_iterator<char>(in), {}};
++    const auto write = [&](const std::vector<char>& content) {
++        std::ofstream{path, std::ios::binary | std::ios::trunc}.write(content.data(),
++                                                                      content.size());
++    };
++    for (size_t i = 0; i < bytes.size(); ++i) {
++        if (i >= 36 && i < 40) {
++            continue; // Reserved field
++        }
++        auto damaged = bytes;
++        damaged[i] ^= 0x20;
++        write(damaged);
++        EXPECT_FALSE(LoadPipelineCacheFile(path, owner)) << i;
++        write({bytes.begin(), bytes.begin() + i});
++        EXPECT_FALSE(LoadPipelineCacheFile(path, owner)) << i;
++    }
++    ASSERT_TRUE(SavePipelineCacheFile(path, owner, data));
++    EXPECT_EQ(LoadPipelineCacheFile(path, owner), data);
++    std::filesystem::remove(path);
++}

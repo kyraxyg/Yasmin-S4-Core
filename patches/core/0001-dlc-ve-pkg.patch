@@ -1,0 +1,2476 @@
+From 282c6ad29de11354c2b57a98c1a4834674630690 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 05:42:04 +0000
+Subject: [PATCH] Keep add-ons apart from the game and read fPKG packages
+
+An add-on extracted over a game replaces its param.sfo, so the game booted with the
+add-on's title, version and attributes. Pick the first param.sfo that is not additional
+content, scan add-ons once, and bring app_content in line with upstream (unmount, linked
+services, entitlement keys, no aborts on damaged folders).
+
+--pkg-info and --install-pkg read packages built with the default passcode. No console
+keys are involved; retail packages are rejected. Add-ons and patches get their own folder.
+---
+ CMakeLists.txt                                |   8 +
+ src/common/aes_xts.cpp                        | 156 ++++
+ src/common/aes_xts.h                          |  39 +
+ src/core/file_format/content_info.cpp         | 134 +++
+ src/core/file_format/content_info.h           |  53 ++
+ src/core/file_format/pkg.cpp                  | 840 ++++++++++++++++++
+ src/core/file_format/pkg.h                    |  98 ++
+ src/core/file_format/pkg_cli.cpp              |  72 ++
+ src/core/file_format/pkg_cli.h                |  17 +
+ src/core/file_format/psf.cpp                  |  38 +-
+ .../libraries/app_content/app_content.cpp     | 299 +++----
+ src/core/libraries/app_content/app_content.h  |   2 +-
+ .../libraries/app_content/app_content_error.h |   1 +
+ src/emulator.cpp                              |  33 +-
+ src/main.cpp                                  |  74 +-
+ tests/CMakeLists.txt                          |  44 +
+ tests/file_format/test_content_info.cpp       | 158 ++++
+ 17 files changed, 1876 insertions(+), 190 deletions(-)
+ create mode 100644 src/common/aes_xts.cpp
+ create mode 100644 src/common/aes_xts.h
+ create mode 100644 src/core/file_format/content_info.cpp
+ create mode 100644 src/core/file_format/content_info.h
+ create mode 100644 src/core/file_format/pkg.cpp
+ create mode 100644 src/core/file_format/pkg.h
+ create mode 100644 src/core/file_format/pkg_cli.cpp
+ create mode 100644 src/core/file_format/pkg_cli.h
+ create mode 100644 tests/file_format/test_content_info.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e56c54a..cc7dc8b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -907,6 +907,14 @@ set(CORE src/core/aerolib/stubs.cpp
+          src/core/file_sys/directories/pfs_directory.cpp
+          src/core/file_sys/directories/pfs_directory.h
+          src/core/file_format/pfs.h
++         src/common/aes_xts.cpp
++         src/common/aes_xts.h
++         src/core/file_format/content_info.cpp
++         src/core/file_format/content_info.h
++         src/core/file_format/pkg.cpp
++         src/core/file_format/pkg.h
++         src/core/file_format/pkg_cli.cpp
++         src/core/file_format/pkg_cli.h
+          src/core/file_format/psf.cpp
+          src/core/file_format/psf.h
+          src/core/file_format/playgo_chunk.cpp
+diff --git a/src/common/aes_xts.cpp b/src/common/aes_xts.cpp
+new file mode 100644
+index 0000000..9d00561
+--- /dev/null
++++ b/src/common/aes_xts.cpp
+@@ -0,0 +1,156 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <cstring>
++
++#include "common/aes.h"
++#include "common/aes_xts.h"
++
++#if defined(__aarch64__) && defined(__linux__)
++#include <arm_neon.h>
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
++#define AES_XTS_ARM64
++#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <immintrin.h>
++#define AES_XTS_X64
++#endif
++
++namespace Common {
++
++namespace {
++
++using Block = std::array<u8, 16>;
++
++void NextTweak(Block& tweak) {
++    u64 lo, hi;
++    std::memcpy(&lo, tweak.data(), 8);
++    std::memcpy(&hi, tweak.data() + 8, 8);
++    const u64 carry = hi >> 63;
++    hi = (hi << 1) | (lo >> 63);
++    lo = (lo << 1) ^ (carry * 0x87);
++    std::memcpy(tweak.data(), &lo, 8);
++    std::memcpy(tweak.data() + 8, &hi, 8);
++}
++
++#if defined(AES_XTS_ARM64)
++#ifdef __clang__
++#define AES_TARGET __attribute__((target("aes")))
++#else
++#define AES_TARGET __attribute__((target("+crypto")))
++#endif
++
++bool DetectHardware() {
++    return (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
++}
++
++// Decrypts up to four sector blocks per iteration so that the AES pipeline stays filled.
++AES_TARGET void DecryptSectorHw(const std::array<Block, 11>& keys, Block& tweak, u8* data) {
++    uint8x16_t k[11];
++    k[0] = vld1q_u8(keys[10].data());
++    for (int i = 1; i < 10; ++i) {
++        k[i] = vaesimcq_u8(vld1q_u8(keys[10 - i].data()));
++    }
++    k[10] = vld1q_u8(keys[0].data());
++    for (size_t off = 0; off < AesXtsDecryptor::SectorSize; off += 64) {
++        uint8x16_t t[4], b[4];
++        for (int j = 0; j < 4; ++j) {
++            t[j] = vld1q_u8(tweak.data());
++            NextTweak(tweak);
++            b[j] = veorq_u8(vld1q_u8(data + off + j * 16), t[j]);
++        }
++        for (int i = 0; i < 9; ++i) {
++            for (int j = 0; j < 4; ++j) {
++                b[j] = vaesimcq_u8(vaesdq_u8(b[j], k[i]));
++            }
++        }
++        for (int j = 0; j < 4; ++j) {
++            b[j] = veorq_u8(vaesdq_u8(b[j], k[9]), k[10]);
++            vst1q_u8(data + off + j * 16, veorq_u8(b[j], t[j]));
++        }
++    }
++}
++#elif defined(AES_XTS_X64)
++bool DetectHardware() {
++    return __builtin_cpu_supports("aes");
++}
++
++__attribute__((target("aes,sse2"))) void DecryptSectorHw(const std::array<Block, 11>& keys,
++                                                         Block& tweak, u8* data) {
++    const auto load = [](const u8* p) __attribute__((target("sse2"))) {
++        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
++    };
++    __m128i k[11];
++    k[0] = load(keys[10].data());
++    for (int i = 1; i < 10; ++i) {
++        k[i] = _mm_aesimc_si128(load(keys[10 - i].data()));
++    }
++    k[10] = load(keys[0].data());
++    for (size_t off = 0; off < AesXtsDecryptor::SectorSize; off += 64) {
++        __m128i t[4], b[4];
++        for (int j = 0; j < 4; ++j) {
++            t[j] = load(tweak.data());
++            NextTweak(tweak);
++            b[j] = _mm_xor_si128(_mm_xor_si128(load(data + off + j * 16), t[j]), k[0]);
++        }
++        for (int i = 1; i < 10; ++i) {
++            for (int j = 0; j < 4; ++j) {
++                b[j] = _mm_aesdec_si128(b[j], k[i]);
++            }
++        }
++        for (int j = 0; j < 4; ++j) {
++            b[j] = _mm_xor_si128(_mm_aesdeclast_si128(b[j], k[10]), t[j]);
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(data + off + j * 16), b[j]);
++        }
++    }
++}
++#else
++bool DetectHardware() {
++    return false;
++}
++void DecryptSectorHw(const std::array<Block, 11>&, Block&, u8*) {}
++#endif
++
++aes::detail::RoundKeys ToPortable(const std::array<Block, 11>& keys) {
++    aes::detail::RoundKeys out(keys.size());
++    static_assert(sizeof(aes::detail::RoundKey) == sizeof(Block));
++    std::memcpy(out.data(), keys.data(), sizeof(keys));
++    return out;
++}
++
++} // namespace
++
++AesXtsDecryptor::AesXtsDecryptor(std::span<const u8, 16> data_key,
++                                 std::span<const u8, 16> tweak_key)
++    : hardware{DetectHardware()} {
++    const auto expand = [](std::span<const u8, 16> key, RoundKeys& out) {
++        const auto keys = aes::detail::expand_key(key.data(), static_cast<int>(key.size()));
++        std::memcpy(out.data(), keys.data(), sizeof(out));
++    };
++    expand(data_key, data_keys);
++    expand(tweak_key, tweak_keys);
++}
++
++void AesXtsDecryptor::DecryptSectors(std::span<u8> data, u64 first_sector) const {
++    const auto portable_tweak = ToPortable(tweak_keys);
++    const auto portable_data = hardware ? aes::detail::RoundKeys{} : ToPortable(data_keys);
++    for (size_t off = 0; off + SectorSize <= data.size(); off += SectorSize) {
++        const u64 sector = first_sector + off / SectorSize;
++        Block tweak{};
++        std::memcpy(tweak.data(), &sector, sizeof(sector));
++        aes::detail::encrypt_state(portable_tweak, tweak.data(), tweak.data());
++        u8* const base = data.data() + off;
++        if (hardware) {
++            DecryptSectorHw(data_keys, tweak, base);
++            continue;
++        }
++        for (size_t i = 0; i < SectorSize; i += 16) {
++            aes::detail::xor_data(base + i, tweak.data());
++            aes::detail::decrypt_state(portable_data, base + i, base + i);
++            aes::detail::xor_data(base + i, tweak.data());
++            NextTweak(tweak);
++        }
++    }
++}
++
++} // namespace Common
+diff --git a/src/common/aes_xts.h b/src/common/aes_xts.h
+new file mode 100644
+index 0000000..031a242
+--- /dev/null
++++ b/src/common/aes_xts.h
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <span>
++#include "common/types.h"
++
++namespace Common {
++
++/// AES-128-XTS decryption as used by PFS images: 4 KiB sectors, little-endian sector tweak.
++/// Uses the ARMv8 or x86 AES instructions when the CPU has them.
++class AesXtsDecryptor {
++public:
++    static constexpr size_t SectorSize = 0x1000;
++
++    AesXtsDecryptor(std::span<const u8, 16> data_key, std::span<const u8, 16> tweak_key);
++
++    /// Decrypts whole sectors in place. data.size() must be a multiple of SectorSize.
++    void DecryptSectors(std::span<u8> data, u64 first_sector) const;
++
++    /// Test hook: forces the portable implementation.
++    void DisableHardware() {
++        hardware = false;
++    }
++    [[nodiscard]] bool UsesHardware() const {
++        return hardware;
++    }
++
++private:
++    using RoundKeys = std::array<std::array<u8, 16>, 11>;
++    RoundKeys data_keys;
++    RoundKeys tweak_keys;
++    bool hardware;
++};
++
++} // namespace Common
+diff --git a/src/core/file_format/content_info.cpp b/src/core/file_format/content_info.cpp
+new file mode 100644
+index 0000000..9640785
+--- /dev/null
++++ b/src/core/file_format/content_info.cpp
+@@ -0,0 +1,134 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <system_error>
++
++#include "common/io_file.h"
++#include "common/logging/log.h"
++#include "core/file_format/content_info.h"
++#include "core/file_format/psf.h"
++
++namespace Core::FileFormat {
++
++namespace fs = std::filesystem;
++
++constexpr size_t TitleIdOffset = 7;
++constexpr size_t TitleIdSize = 9;
++constexpr size_t LabelOffset = 20;
++constexpr size_t LabelSize = 16;
++
++// Entitlement key location in a decrypted license.info and license.dat respectively.
++constexpr s64 LicenseInfoKeyOffset = 0x30;
++constexpr s64 LicenseDatKeyOffset = 0x2E0;
++
++ContentKind ClassifyCategory(std::string_view category) {
++    if (category.starts_with("ac") || category.starts_with("al")) {
++        return ContentKind::AddOn;
++    }
++    if (category.starts_with("gp")) {
++        return ContentKind::Patch;
++    }
++    if (category.starts_with("gd")) {
++        return ContentKind::Game;
++    }
++    return ContentKind::Unknown;
++}
++
++ContentKind ClassifyContent(const PSF& psf) {
++    return ClassifyCategory(psf.GetString("CATEGORY").value_or(""));
++}
++
++bool TryOpenParamSfo(const fs::path& path, PSF& out) {
++    std::error_code ec;
++    if (path.empty() || !fs::is_regular_file(path, ec)) {
++        return false;
++    }
++    const auto size = fs::file_size(path, ec);
++    if (ec || size < sizeof(PSFHeader)) {
++        return false;
++    }
++    return out.Open(path);
++}
++
++std::optional<fs::path> SelectGameParamSfo(std::span<const fs::path> candidates) {
++    for (const auto& candidate : candidates) {
++        PSF psf;
++        if (TryOpenParamSfo(candidate, psf) && ClassifyContent(psf) != ContentKind::AddOn) {
++            return candidate;
++        }
++    }
++    return std::nullopt;
++}
++
++std::string_view TitleIdFromContentId(std::string_view content_id) {
++    return content_id.size() >= TitleIdOffset + TitleIdSize
++               ? content_id.substr(TitleIdOffset, TitleIdSize)
++               : std::string_view{};
++}
++
++std::string_view LabelFromContentId(std::string_view content_id) {
++    return content_id.size() > LabelOffset ? content_id.substr(LabelOffset, LabelSize)
++                                           : std::string_view{};
++}
++
++static std::optional<std::array<u8, 16>> ReadKey(const fs::path& path, s64 offset) {
++    std::error_code ec;
++    if (!fs::is_regular_file(path, ec)) {
++        return std::nullopt;
++    }
++    Common::FS::IOFile file(path, Common::FS::FileAccessMode::Read);
++    std::array<u8, 16> key{};
++    if (!file.IsOpen() || !file.Seek(offset) || file.Read(key) != key.size()) {
++        return std::nullopt;
++    }
++    return key;
++}
++
++std::vector<AddcontFolder> ScanAddcontFolders(const fs::path& dir) {
++    std::vector<AddcontFolder> result;
++    std::error_code ec;
++    fs::directory_iterator it(dir, ec);
++    if (ec) {
++        return result;
++    }
++    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
++        if (ec) {
++            break;
++        }
++        std::error_code entry_ec;
++        if (!it->is_directory(entry_ec)) {
++            continue;
++        }
++        const auto& path = it->path();
++        const auto name = path.filename().string();
++        PSF psf;
++        if (!TryOpenParamSfo(path / "sce_sys/param.sfo", psf)) {
++            LOG_WARNING(Lib_AppContent, "Additional content folder {} has no valid param.sfo",
++                        name);
++            continue;
++        }
++        if (ClassifyContent(psf) != ContentKind::AddOn) {
++            LOG_WARNING(Lib_AppContent, "Folder {} is not additional content", name);
++            continue;
++        }
++        const auto label = LabelFromContentId(psf.GetString("CONTENT_ID").value_or(""));
++        if (label.empty()) {
++            LOG_WARNING(Lib_AppContent, "Additional content {} has a malformed CONTENT_ID", name);
++            continue;
++        }
++        auto key = ReadKey(path / "sce_sys/license.info", LicenseInfoKeyOffset);
++        if (!key) {
++            key = ReadKey(path / "sce_sys/license.dat", LicenseDatKeyOffset);
++        }
++        result.push_back({path, std::string{label}, key});
++    }
++    std::ranges::sort(result, [](const auto& a, const auto& b) {
++        return a.label != b.label ? a.label < b.label : a.path < b.path;
++    });
++    const auto dupes = std::ranges::unique(result, {}, &AddcontFolder::label);
++    result.erase(dupes.begin(), dupes.end());
++    return result;
++}
++
++} // namespace Core::FileFormat
+diff --git a/src/core/file_format/content_info.h b/src/core/file_format/content_info.h
+new file mode 100644
+index 0000000..6959c68
+--- /dev/null
++++ b/src/core/file_format/content_info.h
+@@ -0,0 +1,53 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <filesystem>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "common/types.h"
++
++class PSF;
++
++namespace Core::FileFormat {
++
++enum class ContentKind {
++    Unknown, // No usable CATEGORY. Homebrew and old dumps; treated as a game.
++    Game,    // gd, gde, ...
++    Patch,   // gp, gpc, ...
++    AddOn,   // ac, al: additional content, never bootable by itself
++};
++
++[[nodiscard]] ContentKind ClassifyCategory(std::string_view category);
++[[nodiscard]] ContentKind ClassifyContent(const PSF& psf);
++
++/// Opens a param.sfo without asserting on missing, empty or truncated files.
++[[nodiscard]] bool TryOpenParamSfo(const std::filesystem::path& path, PSF& out);
++
++/// Returns the first candidate which describes a game or a game patch. Additional content dumped
++/// on top of a game folder replaces its param.sfo, and booting with the add-on's metadata gives the
++/// game a wrong title, version, firmware version and attributes.
++[[nodiscard]] std::optional<std::filesystem::path> SelectGameParamSfo(
++    std::span<const std::filesystem::path> candidates);
++
++/// Content ids look like UPXXXX-CUSAXXXXX_XX-ENTITLEMENTLABEL.
++[[nodiscard]] std::string_view TitleIdFromContentId(std::string_view content_id);
++[[nodiscard]] std::string_view LabelFromContentId(std::string_view content_id);
++
++struct AddcontFolder {
++    std::filesystem::path path;
++    std::string label;
++    std::optional<std::array<u8, 16>> key;
++};
++
++/// Lists the additional content installed in `<addon dir>/<title id>`, ordered by label so that
++/// /addcontN numbering does not depend on directory order. Never throws.
++[[nodiscard]] std::vector<AddcontFolder> ScanAddcontFolders(const std::filesystem::path& dir);
++
++} // namespace Core::FileFormat
+diff --git a/src/core/file_format/pkg.cpp b/src/core/file_format/pkg.cpp
+new file mode 100644
+index 0000000..fab9319
+--- /dev/null
++++ b/src/core/file_format/pkg.cpp
+@@ -0,0 +1,840 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <cstring>
++#include <exception>
++#include <memory>
++#include <optional>
++#include <set>
++#include <system_error>
++#include <fmt/format.h>
++#include <zlib.h>
++
++#include "common/aes.h"
++#include "common/aes_xts.h"
++#include "common/sha256.h"
++#include "core/file_format/pkg.h"
++#include "core/file_format/psf.h"
++
++// Formats are documented at https://www.psdevwiki.com/ps4/PKG_files and .../PFS.
++
++namespace Core::FileFormat {
++
++namespace fs = std::filesystem;
++
++namespace {
++
++using Digest = std::array<u8, 32>;
++
++constexpr u32 PkgMagic = 0x7F434E54; // "\x7FCNT"
++constexpr size_t HeaderSize = 0x5A0;
++constexpr u32 MaxEntries = 0x4000;
++constexpr u32 MaxEntrySize = 256_MB;
++constexpr u64 NewCryptFlag = 0x2000000000000000;
++
++constexpr u32 EntryKeysId = 0x10;
++constexpr u32 EntryNamesId = 0x200;
++constexpr u32 LicenseDatId = 0x400;
++constexpr u32 ParamSfoId = 0x1000;
++
++constexpr s64 PfsMagic = 20130315;
++constexpr u16 PfsSigned = 0x1;
++constexpr u16 PfsIs64Bit = 0x2;
++constexpr u16 PfsEncrypted = 0x4;
++constexpr u64 MaxInodes = 1 << 24;
++constexpr u32 DirentFile = 2;
++constexpr u32 DirentDir = 3;
++constexpr int MaxDepth = 64;
++constexpr size_t CopySize = 1_MB;
++
++struct Failure {
++    PkgError error;
++};
++[[noreturn]] void Fail(PkgError error) {
++    throw Failure{error};
++}
++void Check(bool ok, PkgError error = PkgError::Corrupt) {
++    if (!ok) {
++        Fail(error);
++    }
++}
++
++template <typename T>
++T Le(const u8* p) {
++    T value;
++    std::memcpy(&value, p, sizeof(T));
++    return value;
++}
++template <typename T>
++T Be(const u8* p) {
++    T value = 0;
++    for (size_t i = 0; i < sizeof(T); ++i) {
++        value = static_cast<T>((value << 8) | p[i]);
++    }
++    return value;
++}
++
++Digest Sha256(std::initializer_list<std::span<const u8>> parts) {
++    sha256::SHA256 hasher;
++    for (const auto part : parts) {
++        hasher.update(part.data(), part.size());
++    }
++    return hasher.final();
++}
++
++Digest HmacSha256(const Digest& key, std::span<const u8> data) {
++    std::array<u8, 64> inner, outer;
++    inner.fill(0x36);
++    outer.fill(0x5C);
++    for (size_t i = 0; i < key.size(); ++i) {
++        inner[i] ^= key[i];
++        outer[i] ^= key[i];
++    }
++    const auto digest = Sha256({inner, data});
++    return Sha256({outer, digest});
++}
++
++/// Accepts a single relative path component, so that nothing can escape the target folder.
++bool IsSafeName(std::string_view name) {
++    return !name.empty() && name.size() <= 255 && name != "." && name != ".." &&
++           std::ranges::none_of(
++               name, [](char c) { return c == '/' || c == '\\' || c == ':' || c == '\0'; });
++}
++
++fs::path SafeRelativePath(std::string_view name) {
++    fs::path result;
++    while (true) {
++        const auto slash = name.find('/');
++        const auto part = name.substr(0, slash);
++        Check(IsSafeName(part), PkgError::UnsafePath);
++        result /= fs::path(std::u8string(part.begin(), part.end()));
++        if (slash == name.npos) {
++            return result;
++        }
++        name.remove_prefix(slash + 1);
++    }
++}
++
++bool IsTitleId(std::string_view id) {
++    return id.size() == 9 && std::ranges::all_of(id, [](char c) {
++               return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
++           });
++}
++
++/// Random access view over one layer of the package. Read throws Failure.
++class Source {
++public:
++    virtual ~Source() = default;
++    virtual void Read(u64 offset, std::span<u8> out) = 0;
++    u64 size = 0;
++
++protected:
++    void CheckRange(u64 offset, u64 count) const {
++        Check(offset <= size && count <= size - offset);
++    }
++};
++
++/// The outer PFS image inside of the package file, decrypted on the fly.
++class ImageSource final : public Source {
++public:
++    ImageSource(std::function<bool(u64, std::span<u8>)> read_, u64 size_) : read{std::move(read_)} {
++        size = size_;
++    }
++
++    void EnableCrypto(std::span<const u8, 16> data_key, std::span<const u8, 16> tweak_key,
++                      u64 plain_size_) {
++        xts.emplace(data_key, tweak_key);
++        plain_size = plain_size_;
++    }
++
++    void Read(u64 offset, std::span<u8> out) override {
++        CheckRange(offset, out.size());
++        if (!xts) {
++            Check(read(offset, out), PkgError::Truncated);
++            return;
++        }
++        constexpr u64 Sector = Common::AesXtsDecryptor::SectorSize;
++        const u64 begin = offset / Sector * Sector;
++        const u64 end = std::min(size, (offset + out.size() + Sector - 1) / Sector * Sector);
++        buffer.resize(end - begin);
++        Check(read(begin, buffer), PkgError::Truncated);
++        const u64 plain = begin < plain_size ? std::min(plain_size - begin, end - begin) : 0;
++        xts->DecryptSectors(std::span{buffer}.subspan(plain), (begin + plain) / Sector);
++        std::memcpy(out.data(), buffer.data() + (offset - begin), out.size());
++    }
++
++private:
++    std::function<bool(u64, std::span<u8>)> read;
++    std::optional<Common::AesXtsDecryptor> xts;
++    std::vector<u8> buffer;
++    u64 plain_size = 0;
++};
++
++struct Inode {
++    u64 size;
++    u32 blocks;
++    std::array<s32, 12> direct;
++    std::array<s32, 5> indirect;
++};
++
++class Pfs {
++public:
++    struct Node {
++        std::string name;
++        u32 inode;
++        bool is_dir;
++    };
++
++    explicit Pfs(Source& source_) : source{source_} {
++        std::array<u8, 0x400> header;
++        source.Read(0, header);
++        Check(Le<s64>(&header[0]) == 1 && Le<s64>(&header[8]) == PfsMagic);
++        const u16 mode = Le<u16>(&header[0x1C]);
++        Check((mode & PfsIs64Bit) == 0, PkgError::Unsupported);
++        is_signed = (mode & PfsSigned) != 0;
++        block_size = Le<u32>(&header[0x20]);
++        Check(block_size >= 0x1000 && block_size <= 0x100000 && block_size % 0x1000 == 0);
++
++        const u64 inode_count = Le<u64>(&header[0x30]);
++        const u64 inode_blocks = Le<u64>(&header[0x40]);
++        const u32 inode_size = is_signed ? 0x2C8 : 0xA8;
++        const u32 per_block = block_size / inode_size;
++        Check(inode_count > 0 && inode_count <= MaxInodes &&
++              inode_blocks <= source.size / block_size && inode_blocks * per_block >= inode_count);
++
++        std::vector<u8> block(block_size);
++        inodes.reserve(inode_count);
++        for (u64 i = 0; i < inode_blocks && inodes.size() < inode_count; ++i) {
++            source.Read(block_size * (i + 1), block);
++            for (u32 j = 0; j < per_block && inodes.size() < inode_count; ++j) {
++                inodes.push_back(ParseInode(&block[size_t{j} * inode_size]));
++            }
++        }
++    }
++
++    static bool IsEncrypted(Source& source) {
++        std::array<u8, 2> mode;
++        source.Read(0x1C, mode);
++        return (Le<u16>(mode.data()) & PfsEncrypted) != 0;
++    }
++
++    std::vector<Node> List(u32 inode) {
++        const u64 size = Get(inode).size;
++        Check(size <= std::min<u64>(64_MB, source.size));
++        std::vector<u8> data(size);
++        ReadFile(inode, 0, data);
++        std::vector<Node> nodes;
++        for (size_t base = 0; base < data.size(); base += block_size) {
++            const size_t end = std::min<size_t>(data.size(), base + block_size);
++            for (size_t pos = base; pos + 16 <= end;) {
++                const u32 child = Le<u32>(&data[pos]);
++                const u32 type = Le<u32>(&data[pos + 4]);
++                const u32 name_len = Le<u32>(&data[pos + 8]);
++                const u32 entry_size = Le<u32>(&data[pos + 12]);
++                if (entry_size == 0) {
++                    break;
++                }
++                Check(entry_size >= 16 && entry_size <= end - pos && name_len <= entry_size - 16);
++                if (type == DirentFile || type == DirentDir) {
++                    std::string name(reinterpret_cast<const char*>(&data[pos + 16]), name_len);
++                    Check(IsSafeName(name), PkgError::UnsafePath);
++                    Check(child < inodes.size());
++                    nodes.push_back({std::move(name), child, type == DirentDir});
++                }
++                pos += entry_size;
++            }
++        }
++        return nodes;
++    }
++
++    std::optional<Node> Find(u32 dir, std::string_view name) {
++        for (auto& node : List(dir)) {
++            if (node.name == name) {
++                return node;
++            }
++        }
++        return std::nullopt;
++    }
++
++    [[nodiscard]] const Inode& Get(u32 inode) const {
++        Check(inode < inodes.size());
++        return inodes[inode];
++    }
++
++    void ReadFile(u32 inode, u64 offset, std::span<u8> out) {
++        const auto& node = Get(inode);
++        Check(offset <= node.size && out.size() <= node.size - offset);
++        Check((node.size + block_size - 1) / block_size <= node.blocks);
++        const auto& map = BlockMap(inode);
++        while (!out.empty()) {
++            const u64 index = offset / block_size;
++            const u64 skip = offset % block_size;
++            // Merge neighbouring blocks into one read.
++            u64 run = 1;
++            const auto block_at = [&](u64 i) -> u64 {
++                const s32 block = map.empty() ? node.direct[0] : map[i];
++                Check(block > 0);
++                return static_cast<u64>(block) + (map.empty() ? i : 0);
++            };
++            const u64 first = block_at(index);
++            while (run * block_size - skip < out.size() && block_at(index + run) == first + run) {
++                ++run;
++            }
++            const u64 count = std::min<u64>(out.size(), run * block_size - skip);
++            source.Read(first * block_size + skip, out.first(count));
++            out = out.subspan(count);
++            offset += count;
++        }
++    }
++
++private:
++    Inode ParseInode(const u8* p) const {
++        Inode inode{};
++        inode.size = Le<u64>(p + 0x08);
++        inode.blocks = Le<u32>(p + 0x60);
++        const u32 stride = is_signed ? 36 : 4;
++        const u8* ptr = p + 0x64 + (is_signed ? 32 : 0);
++        for (auto& block : inode.direct) {
++            block = Le<s32>(ptr);
++            ptr += stride;
++        }
++        for (auto& block : inode.indirect) {
++            block = Le<s32>(ptr);
++            ptr += stride;
++        }
++        return inode;
++    }
++
++    /// Empty when the blocks follow each other, which is the usual layout.
++    const std::vector<s32>& BlockMap(u32 index) {
++        if (index == mapped_inode) {
++            return map;
++        }
++        const auto& inode = Get(index);
++        map.clear();
++        mapped_inode = index;
++        if (inode.blocks <= 1 || inode.direct[1] == -1) {
++            return map;
++        }
++        Check(inode.blocks <= source.size / block_size);
++        map.reserve(inode.blocks);
++        for (size_t i = 0; i < inode.direct.size() && map.size() < inode.blocks; ++i) {
++            map.push_back(inode.direct[i]);
++        }
++        AppendIndirect(inode.indirect[0], inode.blocks);
++        if (map.size() < inode.blocks) {
++            for (const s32 block : ReadPointers(inode.indirect[1])) {
++                if (map.size() >= inode.blocks) {
++                    break;
++                }
++                AppendIndirect(block, inode.blocks);
++            }
++        }
++        Check(map.size() == inode.blocks, PkgError::Unsupported);
++        return map;
++    }
++
++    void AppendIndirect(s32 block, u32 count) {
++        if (map.size() >= count) {
++            return;
++        }
++        for (const s32 pointer : ReadPointers(block)) {
++            if (map.size() >= count) {
++                break;
++            }
++            map.push_back(pointer);
++        }
++    }
++
++    std::vector<s32> ReadPointers(s32 block) {
++        Check(block > 0);
++        std::vector<u8> data(block_size);
++        source.Read(static_cast<u64>(block) * block_size, data);
++        const u32 stride = is_signed ? 36 : 4;
++        std::vector<s32> result(block_size / stride);
++        for (size_t i = 0; i < result.size(); ++i) {
++            result[i] = Le<s32>(&data[i * stride + stride - 4]);
++        }
++        return result;
++    }
++
++    Source& source;
++    std::vector<Inode> inodes;
++    std::vector<s32> map;
++    std::optional<u32> mapped_inode;
++    u32 block_size = 0;
++    bool is_signed = false;
++};
++
++/// The inner PFS image: a file of the outer PFS, usually stored in zlib compressed 64 KiB blocks.
++class InnerSource final : public Source {
++public:
++    InnerSource(Pfs& outer_, u32 inode_) : outer{outer_}, inode{inode_} {
++        const u64 stored = outer.Get(inode).size;
++        std::array<u8, 0x30> header{};
++        Check(stored >= header.size());
++        outer.ReadFile(inode, 0, header);
++        if (std::memcmp(header.data(), "PFSC", 4) != 0) {
++            size = stored;
++            return;
++        }
++        block_size = Le<u64>(&header[0x10]);
++        const u64 offsets_at = Le<u64>(&header[0x18]);
++        size = Le<u64>(&header[0x28]);
++        Check(block_size >= 0x1000 && block_size <= 0x100000 && size % block_size == 0);
++        // Each block takes at least one table entry, which bounds the allocation.
++        const u64 count = size / block_size + 1;
++        Check(offsets_at <= stored && count <= (stored - offsets_at) / 8);
++        offsets.resize(count);
++        outer.ReadFile(inode, offsets_at, {reinterpret_cast<u8*>(offsets.data()), count * 8});
++        Check(std::ranges::is_sorted(offsets) && offsets.back() <= stored);
++        block.resize(block_size);
++    }
++
++    void Read(u64 offset, std::span<u8> out) override {
++        CheckRange(offset, out.size());
++        if (offsets.empty()) {
++            outer.ReadFile(inode, offset, out);
++            return;
++        }
++        while (!out.empty()) {
++            const u64 index = offset / block_size;
++            const u64 skip = offset % block_size;
++            const u64 count = std::min<u64>(out.size(), block_size - skip);
++            if (skip == 0 && count == block_size) {
++                Load(index, out.first(count));
++            } else {
++                if (cached != index) {
++                    cached.reset();
++                    Load(index, block);
++                    cached = index;
++                }
++                std::memcpy(out.data(), block.data() + skip, count);
++            }
++            out = out.subspan(count);
++            offset += count;
++        }
++    }
++
++private:
++    void Load(u64 index, std::span<u8> out) {
++        const u64 stored = offsets[index + 1] - offsets[index];
++        if (stored == block_size) {
++            outer.ReadFile(inode, offsets[index], out);
++        } else if (stored > block_size) {
++            std::ranges::fill(out, u8{0}); // Marks a hole
++        } else {
++            compressed.resize(stored);
++            outer.ReadFile(inode, offsets[index], compressed);
++            uLongf written = static_cast<uLongf>(out.size());
++            Check(uncompress(out.data(), &written, compressed.data(),
++                             static_cast<uLong>(compressed.size())) == Z_OK &&
++                  written == out.size());
++        }
++    }
++
++    Pfs& outer;
++    u32 inode;
++    u64 block_size = 0;
++    std::vector<u64> offsets;
++    std::vector<u8> block;
++    std::vector<u8> compressed;
++    std::optional<u64> cached;
++};
++
++struct FileJob {
++    fs::path path;
++    u32 inode;
++    u64 size;
++};
++
++void Collect(Pfs& pfs, u32 inode, const fs::path& dir, int depth, std::set<u32>& seen,
++             std::vector<fs::path>& dirs, std::vector<FileJob>& files) {
++    // Directories cannot be linked twice; a repeated inode is a loop in a damaged image.
++    Check(depth < MaxDepth && seen.insert(inode).second);
++    for (const auto& node : pfs.List(inode)) {
++        const auto path = dir / fs::path(std::u8string(node.name.begin(), node.name.end()));
++        if (node.is_dir) {
++            dirs.push_back(path);
++            Collect(pfs, node.inode, path, depth + 1, seen, dirs, files);
++        } else {
++            files.push_back({path, node.inode, pfs.Get(node.inode).size});
++        }
++    }
++}
++
++std::string EntryFallbackName(u32 id) {
++    switch (id) {
++    case LicenseDatId:
++        return "license.dat";
++    case 0x401:
++        return "license.info";
++    case 0x402:
++        return "nptitle.dat";
++    case 0x403:
++        return "npbind.dat";
++    case 0x409:
++        return "psreserved.dat";
++    case ParamSfoId:
++        return "param.sfo";
++    case 0x1001:
++        return "playgo-chunk.dat";
++    case 0x1002:
++        return "playgo-chunk.sha";
++    case 0x1003:
++        return "playgo-manifest.xml";
++    case 0x1006:
++        return "pic1.png";
++    case 0x100B:
++        return "shareparam.json";
++    case 0x100D:
++        return "save_data.png";
++    case 0x1200:
++        return "icon0.png";
++    case 0x1220:
++        return "pic0.png";
++    case 0x1240:
++        return "snd0.at9";
++    default:
++        return id >= 0x1400 && id < 0x1464 ? fmt::format("trophy/trophy{:02}.trp", id - 0x1400)
++                                           : std::string{};
++    }
++}
++
++void CreateDirs(const fs::path& path) {
++    std::error_code ec;
++    fs::create_directories(path, ec);
++    Check(!ec, PkgError::WriteFailed);
++}
++
++void WriteAll(const fs::path& path, std::span<const u8> data) {
++    CreateDirs(path.parent_path());
++    Common::FS::IOFile out(path, Common::FS::FileAccessMode::Create);
++    Check(out.IsOpen() && out.WriteSpan(data) == data.size() && out.Flush(), PkgError::WriteFailed);
++}
++
++} // namespace
++
++std::string_view PkgErrorName(PkgError error) {
++    switch (error) {
++    case PkgError::None:
++        return "none";
++    case PkgError::CannotOpen:
++        return "cannot_open";
++    case PkgError::NotAPkg:
++        return "not_a_pkg";
++    case PkgError::Truncated:
++        return "truncated";
++    case PkgError::PasscodeWrong:
++        return "passcode_wrong";
++    case PkgError::Unsupported:
++        return "unsupported";
++    case PkgError::Corrupt:
++        return "corrupt";
++    case PkgError::UnsafePath:
++        return "unsafe_path";
++    case PkgError::AlreadyInstalled:
++        return "already_installed";
++    case PkgError::NoSpace:
++        return "no_space";
++    case PkgError::WriteFailed:
++        return "write_failed";
++    case PkgError::Cancelled:
++        return "cancelled";
++    }
++    return "unknown";
++}
++
++bool Pkg::ReadAt(u64 offset, std::span<u8> out) const {
++    return offset <= info.file_size && out.size() <= info.file_size - offset &&
++           file.Seek(static_cast<s64>(offset)) &&
++           file.ReadRaw<u8>(out.data(), out.size()) == out.size();
++}
++
++std::array<u8, 32> Pkg::DeriveKey(u32 index) const {
++    const std::array<u8, 4> index_be{0, 0, 0, static_cast<u8>(index)};
++    std::array<u8, 48> padded_id{};
++    std::memcpy(padded_id.data(), info.content_id.data(),
++                std::min(info.content_id.size(), padded_id.size()));
++    const auto index_hash = Sha256({index_be});
++    const auto id_hash = Sha256({padded_id});
++    return Sha256(
++        {index_hash, id_hash, {reinterpret_cast<const u8*>(passcode.data()), passcode.size()}});
++}
++
++PkgError Pkg::ReadEntry(const Entry& entry, std::vector<u8>& out) const {
++    const size_t stored = entry.encrypted ? (size_t{entry.size} + 15) / 16 * 16 : entry.size;
++    out.resize(stored);
++    if (!ReadAt(entry.offset, out)) {
++        return PkgError::Truncated;
++    }
++    if (entry.encrypted) {
++        const auto iv_key = Sha256({entry.raw, DeriveKey(entry.key_index)});
++        const auto keys = aes::detail::expand_key(iv_key.data() + 16, 16);
++        std::array<u8, 16> previous, current;
++        std::memcpy(previous.data(), iv_key.data(), 16);
++        for (size_t i = 0; i < stored; i += 16) {
++            std::memcpy(current.data(), &out[i], 16);
++            aes::detail::decrypt_state(keys, &out[i], &out[i]);
++            aes::detail::xor_data(&out[i], previous.data());
++            previous = current;
++        }
++        out.resize(entry.size);
++    }
++    return PkgError::None;
++}
++
++PkgError Pkg::Open(const fs::path& path, std::string_view passcode_) {
++    info = {};
++    entries.clear();
++    passcode = passcode_;
++    std::error_code ec;
++    if (!fs::is_regular_file(path, ec)) {
++        return PkgError::CannotOpen;
++    }
++    file.Open(path, Common::FS::FileAccessMode::Read);
++    if (!file.IsOpen()) {
++        return PkgError::CannotOpen;
++    }
++    info.file_size = file.GetSize();
++
++    std::array<u8, HeaderSize> header;
++    if (!ReadAt(0, std::span{header}.first(4)) || Be<u32>(header.data()) != PkgMagic) {
++        return PkgError::NotAPkg;
++    }
++    if (!ReadAt(0, header)) {
++        return PkgError::Truncated;
++    }
++    const char* const id = reinterpret_cast<const char*>(&header[0x40]);
++    info.content_id.assign(id, strnlen(id, 0x24));
++    pfs_flags = Be<u64>(&header[0x408]);
++    pfs_offset = Be<u64>(&header[0x410]);
++    pfs_size = Be<u64>(&header[0x418]);
++    if (info.content_id.size() != 0x24) {
++        return PkgError::Corrupt;
++    }
++    if (pfs_offset > info.file_size || pfs_size > info.file_size - pfs_offset) {
++        return PkgError::Truncated;
++    }
++
++    const u32 count = Be<u32>(&header[0x10]);
++    const u32 table_offset = Be<u32>(&header[0x18]);
++    if (count == 0 || count > MaxEntries) {
++        return PkgError::Corrupt;
++    }
++    std::vector<u8> table(size_t{count} * 32);
++    if (!ReadAt(table_offset, table)) {
++        return PkgError::Truncated;
++    }
++    std::vector<u32> name_offsets;
++    for (u32 i = 0; i < count; ++i) {
++        const u8* const raw = &table[size_t{i} * 32];
++        Entry entry{.id = Be<u32>(raw),
++                    .name = {},
++                    .offset = Be<u32>(raw + 16),
++                    .size = Be<u32>(raw + 20),
++                    .encrypted = (Be<u32>(raw + 8) & 0x80000000) != 0,
++                    .key_index = (Be<u32>(raw + 12) & 0xF000) >> 12,
++                    .raw = {}};
++        std::memcpy(entry.raw.data(), raw, 32);
++        if (entry.size > MaxEntrySize) {
++            return PkgError::Corrupt;
++        }
++        if (entry.offset + entry.size > info.file_size) {
++            return PkgError::Truncated;
++        }
++        name_offsets.push_back(Be<u32>(raw + 4));
++        entries.push_back(std::move(entry));
++    }
++
++    const auto find = [&](u32 wanted) { return std::ranges::find(entries, wanted, &Entry::id); };
++    if (const auto names = find(EntryNamesId); names != entries.end()) {
++        std::vector<u8> data;
++        if (const auto error = ReadEntry(*names, data); error != PkgError::None) {
++            return error;
++        }
++        for (size_t i = 0; i < entries.size(); ++i) {
++            if (name_offsets[i] != 0 && name_offsets[i] < data.size()) {
++                const char* const name = reinterpret_cast<const char*>(&data[name_offsets[i]]);
++                entries[i].name.assign(name, strnlen(name, data.size() - name_offsets[i]));
++            }
++        }
++    }
++    for (auto& entry : entries) {
++        if (entry.name.empty()) {
++            entry.name = EntryFallbackName(entry.id);
++        }
++    }
++
++    // The metadata is not encrypted, so that a rejected package can still be named to the user.
++    std::vector<u8> data;
++    PSF psf;
++    const auto sfo = find(ParamSfoId);
++    if (sfo == entries.end() || sfo->encrypted || ReadEntry(*sfo, data) != PkgError::None ||
++        !psf.Open(data)) {
++        return PkgError::Corrupt;
++    }
++    info.category = psf.GetString("CATEGORY").value_or("");
++    info.kind = ClassifyCategory(info.category);
++    info.title = psf.GetString("TITLE").value_or("");
++    info.app_version = psf.GetString("APP_VER").value_or(psf.GetString("VERSION").value_or(""));
++    info.title_id = psf.GetString("TITLE_ID").value_or("");
++    if (!IsTitleId(info.title_id)) {
++        info.title_id = TitleIdFromContentId(info.content_id);
++    }
++    if (!IsTitleId(info.title_id)) {
++        return PkgError::Corrupt;
++    }
++
++    // digest[0] = SHA256(key 0) ^ key 0 tells whether the passcode is right.
++    const auto keys = find(EntryKeysId);
++    if (keys == entries.end() || ReadEntry(*keys, data) != PkgError::None || data.size() < 64) {
++        return PkgError::Corrupt;
++    }
++    const auto key0 = DeriveKey(0);
++    auto digest = Sha256({key0});
++    for (size_t i = 0; i < digest.size(); ++i) {
++        digest[i] ^= key0[i];
++    }
++    if (passcode.size() != 32 || std::memcmp(digest.data(), &data[32], digest.size()) != 0) {
++        return PkgError::PasscodeWrong;
++    }
++    return PkgError::None;
++}
++
++fs::path Pkg::InstallPath(const fs::path& games_dir, const fs::path& addcont_dir) const {
++    switch (info.kind) {
++    case ContentKind::AddOn: {
++        const std::string label{LabelFromContentId(info.content_id)};
++        return addcont_dir / info.title_id / (IsSafeName(label) ? label : info.title_id);
++    }
++    case ContentKind::Patch:
++        return games_dir / (info.title_id + "-patch");
++    default:
++        return games_dir / info.title_id;
++    }
++}
++
++PkgError Pkg::Extract(const fs::path& target, const Progress& progress) const {
++    std::error_code ec;
++    if (fs::exists(target, ec)) {
++        return PkgError::AlreadyInstalled;
++    }
++    fs::path partial = target;
++    partial += ".partial";
++    // Only ever holds the leftovers of an interrupted extraction.
++    fs::remove_all(partial, ec);
++
++    PkgError error;
++    try {
++        CreateDirs(partial);
++        error = ExtractTo(partial, progress);
++    } catch (const Failure& failure) {
++        error = failure.error;
++    } catch (const std::exception&) {
++        error = PkgError::Corrupt; // Out of memory, or a path the file system cannot represent
++    }
++    if (error == PkgError::None) {
++        fs::rename(partial, target, ec);
++        if (!ec) {
++            return PkgError::None;
++        }
++        error = PkgError::WriteFailed;
++    }
++    fs::remove_all(partial, ec);
++    return error;
++}
++
++PkgError Pkg::ExtractTo(const fs::path& dir, const Progress& progress) const {
++    u64 done = 0;
++    u64 total = 0;
++    const auto report = [&](u64 count) {
++        done += count;
++        Check(!progress || progress(done, total), PkgError::Cancelled);
++    };
++    const auto is_wanted = [](const Entry& entry) {
++        return entry.id >= LicenseDatId && !entry.name.empty() && !entry.name.starts_with('.');
++    };
++    for (const auto& entry : entries) {
++        total += is_wanted(entry) ? entry.size : 0;
++    }
++
++    // License-only add-ons have no file system.
++    std::unique_ptr<ImageSource> image;
++    std::unique_ptr<Pfs> outer, inner;
++    std::unique_ptr<InnerSource> inner_source;
++    std::vector<fs::path> dirs;
++    std::vector<FileJob> files;
++    if (pfs_size != 0) {
++        image = std::make_unique<ImageSource>(
++            [this](u64 offset, std::span<u8> out) { return ReadAt(pfs_offset + offset, out); },
++            pfs_size);
++        if (Pfs::IsEncrypted(*image)) {
++            std::array<u8, 20> seed{1};
++            std::array<u8, 4> block_size;
++            image->Read(0x370, std::span{seed}.subspan(4));
++            image->Read(0x20, block_size);
++            auto key = DeriveKey(1);
++            if ((pfs_flags & NewCryptFlag) != 0) {
++                key = HmacSha256(key, std::span{seed}.subspan(4));
++            }
++            const auto keys = HmacSha256(key, seed);
++            image->EnableCrypto(std::span{keys}.subspan<16, 16>(), std::span{keys}.first<16>(),
++                                Le<u32>(block_size.data()));
++        }
++        outer = std::make_unique<Pfs>(*image);
++        const auto open_root = [](Pfs& pfs) {
++            const auto root = pfs.Find(0, "uroot");
++            Check(root && root->is_dir);
++            return root->inode;
++        };
++        const auto image_file = outer->Find(open_root(*outer), "pfs_image.dat");
++        Check(image_file && !image_file->is_dir);
++        inner_source = std::make_unique<InnerSource>(*outer, image_file->inode);
++        inner = std::make_unique<Pfs>(*inner_source);
++        std::set<u32> seen;
++        Collect(*inner, open_root(*inner), {}, 0, seen, dirs, files);
++        for (const auto& job : files) {
++            Check(job.size <= inner_source->size);
++            total += job.size;
++        }
++    }
++
++    std::error_code ec;
++    if (const auto space = fs::space(dir, ec); !ec && space.available < total) {
++        return PkgError::NoSpace;
++    }
++
++    for (const auto& path : dirs) {
++        CreateDirs(dir / path);
++    }
++    std::vector<u8> buffer(CopySize);
++    for (const auto& job : files) {
++        Common::FS::IOFile out(dir / job.path, Common::FS::FileAccessMode::Create);
++        Check(out.IsOpen(), PkgError::WriteFailed);
++        for (u64 pos = 0; pos < job.size;) {
++            const auto chunk = std::span{buffer}.first(std::min<u64>(job.size - pos, CopySize));
++            inner->ReadFile(job.inode, pos, chunk);
++            Check(out.WriteSpan<u8>(chunk) == chunk.size(), PkgError::WriteFailed);
++            pos += chunk.size();
++            report(chunk.size());
++        }
++        Check(out.Flush(), PkgError::WriteFailed);
++    }
++
++    // sce_sys lives outside of the file system: param.sfo, icons, trophies, licenses.
++    for (const auto& entry : entries) {
++        if (!is_wanted(entry)) {
++            continue;
++        }
++        if (const auto error = ReadEntry(entry, buffer); error != PkgError::None) {
++            return error;
++        }
++        WriteAll(dir / "sce_sys" / SafeRelativePath(entry.name), buffer);
++        report(entry.size);
++    }
++    return PkgError::None;
++}
++
++} // namespace Core::FileFormat
+diff --git a/src/core/file_format/pkg.h b/src/core/file_format/pkg.h
+new file mode 100644
+index 0000000..ab38cb6
+--- /dev/null
++++ b/src/core/file_format/pkg.h
+@@ -0,0 +1,98 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <filesystem>
++#include <functional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "common/io_file.h"
++#include "common/types.h"
++#include "core/file_format/content_info.h"
++
++namespace Core::FileFormat {
++
++enum class PkgError {
++    None,
++    CannotOpen,
++    NotAPkg,
++    Truncated,     // Smaller than the header says: incomplete download or copy
++    PasscodeWrong, // Retail package, or a package built with another passcode
++    Unsupported,
++    Corrupt,
++    UnsafePath, // A file name would escape the target folder
++    AlreadyInstalled,
++    NoSpace,
++    WriteFailed,
++    Cancelled,
++};
++
++/// Stable machine readable name, e.g. "passcode_wrong".
++[[nodiscard]] std::string_view PkgErrorName(PkgError error);
++
++struct PkgInfo {
++    ContentKind kind = ContentKind::Unknown;
++    std::string content_id;
++    std::string title_id;
++    std::string title;
++    std::string app_version;
++    std::string category;
++    u64 file_size = 0;
++};
++
++/// Reads packages which were built with a known passcode (homebrew and self-made backups; those use
++/// 32 zeroes). It contains no console or signing keys, so retail packages are rejected.
++class Pkg {
++public:
++    static constexpr std::string_view DefaultPasscode = "00000000000000000000000000000000";
++
++    using Progress = std::function<bool(u64 done, u64 total)>; // Return false to cancel.
++
++    [[nodiscard]] PkgError Open(const std::filesystem::path& path,
++                                std::string_view passcode = DefaultPasscode);
++
++    [[nodiscard]] const PkgInfo& Info() const {
++        return info;
++    }
++
++    /// Where the content belongs. Add-ons never end up in the games folder, where their param.sfo
++    /// would take the place of the game's.
++    [[nodiscard]] std::filesystem::path InstallPath(const std::filesystem::path& games_dir,
++                                                    const std::filesystem::path& addcont_dir) const;
++
++    /// Extracts into a temporary sibling folder and renames it when complete, so a failed or
++    /// cancelled extraction never looks like an installed game.
++    [[nodiscard]] PkgError Extract(const std::filesystem::path& target,
++                                   const Progress& progress = {}) const;
++
++private:
++    struct Entry {
++        u32 id;
++        std::string name;
++        u64 offset;
++        u32 size;
++        bool encrypted;
++        u32 key_index;
++        std::array<u8, 32> raw;
++    };
++
++    [[nodiscard]] bool ReadAt(u64 offset, std::span<u8> out) const;
++    [[nodiscard]] std::array<u8, 32> DeriveKey(u32 index) const;
++    [[nodiscard]] PkgError ReadEntry(const Entry& entry, std::vector<u8>& out) const;
++    [[nodiscard]] PkgError ExtractTo(const std::filesystem::path& dir,
++                                     const Progress& progress) const;
++
++    Common::FS::IOFile file;
++    PkgInfo info;
++    std::string passcode;
++    std::vector<Entry> entries;
++    u64 pfs_offset = 0;
++    u64 pfs_size = 0;
++    u64 pfs_flags = 0;
++};
++
++} // namespace Core::FileFormat
+diff --git a/src/core/file_format/pkg_cli.cpp b/src/core/file_format/pkg_cli.cpp
+new file mode 100644
+index 0000000..5c84730
+--- /dev/null
++++ b/src/core/file_format/pkg_cli.cpp
+@@ -0,0 +1,72 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <ostream>
++#include <nlohmann/json.hpp>
++
++#include "core/file_format/pkg.h"
++#include "core/file_format/pkg_cli.h"
++
++namespace Core::FileFormat {
++
++static void Emit(std::ostream& out, const nlohmann::json& event) {
++    // Titles in damaged packages may not be valid UTF-8.
++    out << event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << std::endl;
++}
++
++static std::string ToUtf8(const std::filesystem::path& path) {
++    const auto text = path.u8string();
++    return {text.begin(), text.end()};
++}
++
++static int EmitError(std::ostream& out, PkgError error) {
++    Emit(out, {{"event", "error"}, {"code", PkgErrorName(error)}});
++    return 1;
++}
++
++static void EmitInfo(std::ostream& out, const PkgInfo& info, PkgError error) {
++    static constexpr const char* Kinds[] = {"unknown", "game", "patch", "addon"};
++    Emit(out, {{"event", "info"},
++               {"kind", Kinds[static_cast<int>(info.kind)]},
++               {"title", info.title},
++               {"title_id", info.title_id},
++               {"content_id", info.content_id},
++               {"version", info.app_version},
++               {"size", info.file_size},
++               {"installable", error == PkgError::None}});
++}
++
++int RunPkgInfo(const std::filesystem::path& path, std::ostream& out) {
++    Pkg pkg;
++    const auto error = pkg.Open(path);
++    if (error == PkgError::None || error == PkgError::PasscodeWrong) {
++        EmitInfo(out, pkg.Info(), error);
++    }
++    return error == PkgError::None ? 0 : EmitError(out, error);
++}
++
++int RunPkgInstall(const std::filesystem::path& path, const std::filesystem::path& games_dir,
++                  const std::filesystem::path& addcont_dir, std::ostream& out) {
++    Pkg pkg;
++    if (const auto error = pkg.Open(path); error != PkgError::None) {
++        return EmitError(out, error);
++    }
++    EmitInfo(out, pkg.Info(), PkgError::None);
++    const auto target = pkg.InstallPath(games_dir, addcont_dir);
++    u64 last_permille = ~0ull;
++    const auto error = pkg.Extract(target, [&](u64 done, u64 total) {
++        const u64 permille = total == 0 ? 1000 : done * 1000 / total;
++        if (permille != last_permille) {
++            last_permille = permille;
++            Emit(out, {{"event", "progress"}, {"done", done}, {"total", total}});
++        }
++        return static_cast<bool>(out); // The launcher closing the pipe cancels the install.
++    });
++    if (error != PkgError::None) {
++        return EmitError(out, error);
++    }
++    Emit(out, {{"event", "installed"}, {"path", ToUtf8(target)}});
++    return 0;
++}
++
++} // namespace Core::FileFormat
+diff --git a/src/core/file_format/pkg_cli.h b/src/core/file_format/pkg_cli.h
+new file mode 100644
+index 0000000..018672e
+--- /dev/null
++++ b/src/core/file_format/pkg_cli.h
+@@ -0,0 +1,17 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <filesystem>
++#include <iosfwd>
++
++namespace Core::FileFormat {
++
++/// Backs --pkg-info and --install-pkg. Prints one JSON object per line so that a launcher can
++/// drive it: {"event":"info"|"progress"|"installed"|"error", ...}. Returns the exit code.
++int RunPkgInfo(const std::filesystem::path& pkg, std::ostream& out);
++int RunPkgInstall(const std::filesystem::path& pkg, const std::filesystem::path& games_dir,
++                  const std::filesystem::path& addcont_dir, std::ostream& out);
++
++} // namespace Core::FileFormat
+diff --git a/src/core/file_format/psf.cpp b/src/core/file_format/psf.cpp
+index c5be741..14b6b61 100644
+--- a/src/core/file_format/psf.cpp
++++ b/src/core/file_format/psf.cpp
+@@ -52,7 +52,15 @@ bool PSF::Open(const std::vector<u8>& psf_buffer) {
+     map_strings.clear();
+     map_integers.clear();
+ 
+-    // Parse file contents
++    // Parse file contents. The buffer may come from a damaged dump or an untrusted package.
++    const u64 size = psf_buffer.size();
++    if (size < sizeof(PSFHeader)) {
++        LOG_ERROR(Core, "PSF is truncated");
++        return false;
++    }
++    const auto terminated = [&](u64 offset) {
++        return offset < size && std::memchr(psf_data + offset, 0, size - offset) != nullptr;
++    };
+     PSFHeader header{};
+     std::memcpy(&header, psf_data, sizeof(header));
+ 
+@@ -65,11 +73,24 @@ bool PSF::Open(const std::vector<u8>& psf_buffer) {
+         return false;
+     }
+ 
++    if (header.index_table_entries > (size - sizeof(PSFHeader)) / sizeof(PSFRawEntry)) {
++        LOG_ERROR(Core, "PSF index table is out of bounds");
++        return false;
++    }
++
+     for (u32 i = 0; i < header.index_table_entries; i++) {
+         PSFRawEntry raw_entry{};
+         std::memcpy(&raw_entry, psf_data + sizeof(PSFHeader) + i * sizeof(PSFRawEntry),
+                     sizeof(raw_entry));
+ 
++        const u64 key_offset = u64{header.key_table_offset} + raw_entry.key_offset;
++        const u64 data_offset = u64{header.data_table_offset} + raw_entry.data_offset;
++        if (!terminated(key_offset) || data_offset > size ||
++            raw_entry.param_len > size - data_offset) {
++            LOG_ERROR(Core, "PSF entry {} is out of bounds", i);
++            return false;
++        }
++
+         Entry& entry = entry_list.emplace_back();
+         entry.key = std::string{(char*)(psf_data + header.key_table_offset + raw_entry.key_offset)};
+         entry.param_fmt = static_cast<PSFEntryFmt>(raw_entry.param_fmt.Raw());
+@@ -84,16 +105,25 @@ bool PSF::Open(const std::vector<u8>& psf_buffer) {
+             map_binaries.emplace(i, std::move(value));
+         } break;
+         case PSFEntryFmt::Text: {
++            if (!terminated(data_offset)) {
++                LOG_ERROR(Core, "PSF string {} is not terminated", entry.key);
++                return false;
++            }
+             std::string c_str{reinterpret_cast<const char*>(data)};
+             map_strings.emplace(i, std::move(c_str));
+         } break;
+         case PSFEntryFmt::Integer: {
+-            ASSERT_MSG(raw_entry.param_len == sizeof(s32), "PSF integer entry size mismatch");
+-            s32 integer = *(s32*)data;
++            if (raw_entry.param_len != sizeof(s32)) {
++                LOG_ERROR(Core, "PSF integer entry size mismatch");
++                return false;
++            }
++            s32 integer;
++            std::memcpy(&integer, data, sizeof(integer));
+             map_integers.emplace(i, integer);
+         } break;
+         default:
+-            UNREACHABLE_MSG("Unknown PSF entry format");
++            LOG_ERROR(Core, "Unknown PSF entry format in {}", entry.key);
++            return false;
+         }
+     }
+     return true;
+diff --git a/src/core/libraries/app_content/app_content.cpp b/src/core/libraries/app_content/app_content.cpp
+index 34b4c99..9fcd0a5 100644
+--- a/src/core/libraries/app_content/app_content.cpp
++++ b/src/core/libraries/app_content/app_content.cpp
+@@ -1,7 +1,13 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <cmath>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++#include <fmt/format.h>
+ 
+ #include "app_content.h"
+ #include "common/assert.h"
+@@ -9,6 +15,7 @@
+ #include "common/logging/log.h"
+ #include "common/singleton.h"
+ #include "core/emulator_settings.h"
++#include "core/file_format/content_info.h"
+ #include "core/file_format/psf.h"
+ #include "core/file_sys/fs.h"
+ #include "core/libraries/app_content/app_content_error.h"
+@@ -19,23 +26,38 @@
+ namespace Libraries::AppContent {
+ 
+ struct AddContInfo {
+-    char entitlement_label[ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE];
+-    OrbisAppContentAddcontDownloadStatus status;
+-    OrbisAppContentGetEntitlementKey key;
++    u32 service_label{};
++    std::string entitlement_label;
++    OrbisAppContentAddcontDownloadStatus status{};
++    OrbisAppContentGetEntitlementKey key{};
++    std::filesystem::path path;
+ };
+ 
+-static std::array<AddContInfo, ORBIS_APP_CONTENT_INFO_LIST_MAX_SIZE> addcont_info = {{
+-    {"0000000000000000",
+-     OrbisAppContentAddcontDownloadStatus::Installed,
+-     {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-      0x00}},
+-}};
++constexpr u32 MaxServiceLabel = 7;
++
++// Rebuilt by every sceAppContentInitialize. The index of an entry is its /addcontN number.
++static std::vector<AddContInfo> addcont_info;
+ 
+ static s32 sdk_ver = 0;
+-static s32 addcont_count = 0;
+ static std::string title_id;
+ static bool is_initialized = false;
+ 
++static AddContInfo* FindAddcont(u32 service_label, const OrbisNpUnifiedEntitlementLabel& label) {
++    const std::string_view wanted{label.data,
++                                  strnlen(label.data, ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE - 1)};
++    const auto it = std::ranges::find_if(addcont_info, [&](const AddContInfo& info) {
++        return info.service_label == service_label && info.entitlement_label == wanted;
++    });
++    return it == addcont_info.end() ? nullptr : &*it;
++}
++
++static void CopyInfo(const AddContInfo& src, OrbisAppContentAddcontInfo& dst) {
++    std::memset(&dst.entitlement_label, 0, sizeof(dst.entitlement_label));
++    src.entitlement_label.copy(dst.entitlement_label.data,
++                               ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE - 1);
++    dst.status = src.status;
++}
++
+ int PS4_SYSV_ABI _Z5dummyv() {
+     LOG_ERROR(Lib_AppContent, "(STUBBED) called");
+     return ORBIS_OK;
+@@ -61,62 +83,29 @@ int PS4_SYSV_ABI sceAppContentAddcontMount(u32 service_label,
+                                            OrbisAppContentMountPoint* mount_point) {
+     LOG_INFO(Lib_AppContent, "called");
+ 
+-    const auto& addon_path = EmulatorSettings.GetAddonInstallDir() / title_id;
+-    auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+-
+-    // Determine which loaded additional content this entitlement label is for.
+-    s32 i = 0;
+-    while (i < addcont_count) {
+-        if (strncmp(entitlement_label->data, addcont_info[i].entitlement_label,
+-                    ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE - 1) == 0) {
+-            snprintf(mount_point->data, ORBIS_APP_CONTENT_MOUNTPOINT_DATA_MAXSIZE, "/addcont%d", i);
+-            break;
+-        }
+-        ++i;
++    if (!is_initialized) {
++        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
++    }
++    if (service_label > MaxServiceLabel || entitlement_label == nullptr || mount_point == nullptr) {
++        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+     }
+ 
+-    if (i == addcont_count) {
++    const auto* info = FindAddcont(service_label, *entitlement_label);
++    if (info == nullptr) {
+         // None of the loaded additional content match the entitlement label requested.
+         return ORBIS_APP_CONTENT_ERROR_NOT_FOUND;
+     }
+-
+-    // Find which directory corresponds to this entitlement
+-    for (const auto& entry : std::filesystem::directory_iterator(addon_path)) {
+-        if (!entry.is_directory()) {
+-            continue;
+-        }
+-
+-        // Open the param.sfo in this folder
+-        PSF* dlc_params = new PSF();
+-        const auto& param_sfo_path = entry.path() / "sce_sys/param.sfo";
+-        if (!std::filesystem::exists(param_sfo_path)) {
+-            // This folder doesn't have a param.sfo
+-            continue;
+-        }
+-        dlc_params->Open(param_sfo_path);
+-
+-        // Validate the available params
+-        auto category = dlc_params->GetString("CATEGORY");
+-        auto content_id = dlc_params->GetString("CONTENT_ID");
+-        if (!category.has_value() || strncmp(category.value().data(), "ac", 2) != 0 ||
+-            !content_id.has_value() ||
+-            content_id.value().length() <= ORBIS_APP_CONTENT_ENTITLEMENT_LABEL_OFFSET) {
+-            // This folder fails the error checks performed in sceAppContentInitialize.
+-            continue;
+-        }
+-
+-        auto entitlement_id = content_id.value().substr(ORBIS_APP_CONTENT_ENTITLEMENT_LABEL_OFFSET);
+-        if (strncmp(entitlement_id.data(), entitlement_label->data, entitlement_id.length()) == 0) {
+-            // We've located the correct folder.
+-            mnt->Mount(entry.path(), mount_point->data);
+-            return ORBIS_OK;
+-        }
++    std::error_code ec;
++    if (!std::filesystem::is_directory(info->path, ec)) {
++        LOG_ERROR(Lib_AppContent, "Folder for entitlement {} was removed", info->entitlement_label);
++        return ORBIS_APP_CONTENT_ERROR_NOT_FOUND;
+     }
+ 
+-    // Hitting this shouldn't be possible, as it would mean the entitlement was loaded,
+-    // but the folder it was loaded from doesn't exist.
+-    UNREACHABLE_MSG("Folder for loaded entitlement label {} doesn't exist.",
+-                    entitlement_label->data);
++    snprintf(mount_point->data, ORBIS_APP_CONTENT_MOUNTPOINT_DATA_MAXSIZE, "/addcont%d",
++             static_cast<s32>(info - addcont_info.data()));
++    auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
++    mnt->Mount(info->path, mount_point->data, true);
++    return ORBIS_OK;
+ }
+ 
+ int PS4_SYSV_ABI sceAppContentAddcontShrink() {
+@@ -124,8 +113,21 @@ int PS4_SYSV_ABI sceAppContentAddcontShrink() {
+     return ORBIS_OK;
+ }
+ 
+-int PS4_SYSV_ABI sceAppContentAddcontUnmount() {
+-    LOG_ERROR(Lib_AppContent, "(STUBBED) called");
++int PS4_SYSV_ABI sceAppContentAddcontUnmount(OrbisAppContentMountPoint* mount_point) {
++    if (!is_initialized) {
++        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
++    }
++    if (mount_point == nullptr) {
++        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
++    }
++    const std::string guest{mount_point->data,
++                            strnlen(mount_point->data, sizeof(mount_point->data))};
++    LOG_INFO(Lib_AppContent, "called, mount_point = {}", guest);
++    if (!guest.starts_with("/addcont")) {
++        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
++    }
++    auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
++    mnt->Unmount({}, guest);
+     return ORBIS_OK;
+ }
+ 
+@@ -205,25 +207,20 @@ int PS4_SYSV_ABI sceAppContentGetAddcontInfo(u32 service_label,
+                                              OrbisAppContentAddcontInfo* info) {
+     LOG_INFO(Lib_AppContent, "called");
+ 
+-    if (entitlementLabel == nullptr || info == nullptr) {
++    if (!is_initialized) {
++        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
++    }
++    if (service_label > MaxServiceLabel || entitlementLabel == nullptr || info == nullptr) {
+         return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+     }
+ 
+-    for (auto i = 0; i < addcont_count; i++) {
+-        if (strncmp(entitlementLabel->data, addcont_info[i].entitlement_label,
+-                    ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE - 1) != 0) {
+-            continue;
+-        }
+-
+-        LOG_INFO(Lib_AppContent, "found DLC {}", entitlementLabel->data);
+-
+-        strncpy(info->entitlement_label.data, addcont_info[i].entitlement_label,
+-                ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE);
+-        info->status = addcont_info[i].status;
+-        return ORBIS_OK;
++    const auto* found = FindAddcont(service_label, *entitlementLabel);
++    if (found == nullptr) {
++        return ORBIS_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
+     }
+-
+-    return ORBIS_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
++    LOG_INFO(Lib_AppContent, "found DLC {}", found->entitlement_label);
++    CopyInfo(*found, *info);
++    return ORBIS_OK;
+ }
+ 
+ int PS4_SYSV_ABI sceAppContentGetAddcontInfoList(u32 service_label,
+@@ -231,26 +228,34 @@ int PS4_SYSV_ABI sceAppContentGetAddcontInfoList(u32 service_label,
+                                                  u32* hit_num) {
+     LOG_INFO(Lib_AppContent, "called");
+ 
+-    if (list_num == 0 || list == nullptr) {
+-        if (hit_num == nullptr) {
+-            return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+-        }
+-
+-        *hit_num = addcont_count;
+-        return ORBIS_OK;
++    if (!is_initialized) {
++        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
++    }
++    if (service_label > MaxServiceLabel) {
++        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+     }
+ 
+-    int dlcs_to_list = addcont_count < list_num ? addcont_count : list_num;
+-    for (int i = 0; i < dlcs_to_list; i++) {
+-        strncpy(list[i].entitlement_label.data, addcont_info[i].entitlement_label,
+-                ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE);
+-        list[i].status = addcont_info[i].status;
++    const bool count_only = list_num == 0 || list == nullptr;
++    if (count_only && hit_num == nullptr) {
++        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+     }
+ 
++    u32 hits = 0;
++    for (const auto& info : addcont_info) {
++        if (info.service_label != service_label) {
++            continue;
++        }
++        if (!count_only) {
++            if (hits == list_num) {
++                break;
++            }
++            CopyInfo(info, list[hits]);
++        }
++        ++hits;
++    }
+     if (hit_num != nullptr) {
+-        *hit_num = dlcs_to_list;
++        *hit_num = hits;
+     }
+-
+     return ORBIS_OK;
+ }
+ 
+@@ -259,21 +264,19 @@ int PS4_SYSV_ABI sceAppContentGetEntitlementKey(
+     OrbisAppContentGetEntitlementKey* key) {
+     LOG_INFO(Lib_AppContent, "called");
+ 
+-    if (entitlement_label == nullptr || key == nullptr) {
++    if (!is_initialized) {
++        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
++    }
++    if (service_label > MaxServiceLabel || entitlement_label == nullptr || key == nullptr) {
+         return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+     }
+ 
+-    for (int i = 0; i < addcont_count; i++) {
+-        if (strncmp(entitlement_label->data, addcont_info[i].entitlement_label,
+-                    ORBIS_NP_UNIFIED_ENTITLEMENT_LABEL_SIZE - 1) != 0) {
+-            continue;
+-        }
+-
+-        memcpy(key->data, addcont_info[i].key.data, ORBIS_APP_CONTENT_ENTITLEMENT_KEY_SIZE);
+-        return ORBIS_OK;
++    const auto* info = FindAddcont(service_label, *entitlement_label);
++    if (info == nullptr) {
++        return ORBIS_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
+     }
+-
+-    return ORBIS_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
++    memcpy(key->data, info->key.data, ORBIS_APP_CONTENT_ENTITLEMENT_KEY_SIZE);
++    return ORBIS_OK;
+ }
+ 
+ int PS4_SYSV_ABI sceAppContentGetRegion() {
+@@ -283,81 +286,63 @@ int PS4_SYSV_ABI sceAppContentGetRegion() {
+ 
+ int PS4_SYSV_ABI sceAppContentInitialize(const OrbisAppContentInitParam* initParam,
+                                          OrbisAppContentBootParam* bootParam) {
+-    if (bootParam == nullptr) {
+-        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+-    }
+-
+     if (sdk_ver >= Common::ElfInfo::FW_150 && is_initialized) {
+         LOG_ERROR(Lib_AppContent, "Already initialized");
+         return ORBIS_APP_CONTENT_ERROR_BUSY;
+     }
+ 
+     LOG_WARNING(Lib_AppContent, "(DUMMY) called");
+-    bootParam->attr = 0;
++    if (bootParam != nullptr) {
++        bootParam->attr = 0;
++    }
+     is_initialized = true;
+-    auto* param_sfo = Common::Singleton<PSF>::Instance();
++    addcont_info.clear();
+ 
+-    const auto addons_dir = EmulatorSettings.GetAddonInstallDir();
+-    if (const auto value = param_sfo->GetString("TITLE_ID"); value.has_value()) {
+-        title_id = *value;
+-    } else {
+-        UNREACHABLE_MSG("Failed to get TITLE_ID");
++    const auto* param_sfo = Common::Singleton<PSF>::Instance();
++    title_id = param_sfo->GetString("TITLE_ID").value_or("");
++    if (title_id.empty()) {
++        title_id =
++            Core::FileFormat::TitleIdFromContentId(param_sfo->GetString("CONTENT_ID").value_or(""));
+     }
+-    const auto addon_path = addons_dir / title_id;
+-    if (!std::filesystem::exists(addon_path)) {
++    if (title_id.empty()) {
++        LOG_ERROR(Lib_AppContent, "No TITLE_ID, additional content is unavailable");
+         return ORBIS_OK;
+     }
+ 
+-    for (const auto& entry : std::filesystem::directory_iterator(addon_path)) {
+-        if (entry.is_directory()) {
+-            // Look for a param.sfo in the additional content directory.
+-            const auto& param_sfo_path = entry.path() / "sce_sys/param.sfo";
+-            if (!std::filesystem::exists(param_sfo_path)) {
+-                LOG_WARNING(Lib_AppContent, "Additonal content folder {} has no param.sfo",
+-                            entry.path().filename().string());
++    // Slot 0 is the game itself. Games can also link the additional content of up to seven other
++    // services, e.g. a different region of the same title (UPXXXX-CUSAXXXXX_XX).
++    const auto addons_dir = EmulatorSettings.GetAddonInstallDir();
++    for (u32 slot = 0; slot <= MaxServiceLabel; ++slot) {
++        std::string service_title = title_id;
++        if (slot != 0) {
++            const auto service_id =
++                param_sfo->GetString(fmt::format("SERVICE_ID_ADDCONT_ADD_{}", slot)).value_or("");
++            service_title = Core::FileFormat::TitleIdFromContentId(service_id);
++            if (service_title.empty()) {
+                 continue;
+             }
+-
+-            // Open the param.sfo, make sure it's actually for additional content.
+-            PSF* dlc_params = new PSF();
+-            dlc_params->Open(param_sfo_path);
+-
+-            auto category = dlc_params->GetString("CATEGORY");
+-            if (category.has_value() && strncmp(category.value().data(), "ac", 2) == 0) {
+-                // We've located additional content. Find the entitlement id from the content id.
+-                auto content_id = dlc_params->GetString("CONTENT_ID");
+-                if (!content_id.has_value()) {
+-                    LOG_WARNING(Lib_AppContent,
+-                                "Additonal content {} param.sfo is missing CONTENT_ID",
+-                                entry.path().filename().string());
+-                    continue;
+-                }
+-
+-                // content id's have consistent formatting, so this will always work.
+-                // They follow the format UPXXXX-CUSAXXXXX_XX-entitlement
+-                if (content_id.value().length() <= ORBIS_APP_CONTENT_ENTITLEMENT_LABEL_OFFSET) {
+-                    LOG_WARNING(Lib_AppContent,
+-                                "Additonal content {} param.sfo has malformed CONTENT_ID",
+-                                entry.path().filename().string());
+-                    continue;
+-                }
+-                auto entitlement_id =
+-                    content_id.value().substr(ORBIS_APP_CONTENT_ENTITLEMENT_LABEL_OFFSET);
+-                LOG_INFO(Lib_AppContent, "Entitlement {} found", entitlement_id);
+-
+-                // Save the additional content info in addcont_info.
+-                auto& info = addcont_info[addcont_count++];
+-                entitlement_id.copy(info.entitlement_label, entitlement_id.length());
+-                info.status = OrbisAppContentAddcontDownloadStatus::Installed;
++        }
++        for (auto& folder : Core::FileFormat::ScanAddcontFolders(addons_dir / service_title)) {
++            if (addcont_info.size() >= ORBIS_APP_CONTENT_INFO_LIST_MAX_SIZE) {
++                LOG_ERROR(Lib_AppContent, "Too many entitlements, ignoring {}", folder.label);
++                break;
++            }
++            LOG_INFO(Lib_AppContent, "Entitlement {} found for service_label {}", folder.label,
++                     slot);
++            auto& info = addcont_info.emplace_back();
++            info.service_label = slot;
++            info.entitlement_label = std::move(folder.label);
++            info.status = OrbisAppContentAddcontDownloadStatus::Installed;
++            info.path = std::move(folder.path);
++            if (folder.key) {
++                memcpy(info.key.data, folder.key->data(), sizeof(info.key.data));
+             } else {
+-                LOG_WARNING(Lib_AppContent, "Additonal content folder {} is not additional content",
+-                            entry.path().filename().string());
+-                continue;
++                LOG_WARNING(Lib_AppContent, "No entitlement key for {}", info.entitlement_label);
+             }
+         }
+     }
+ 
+-    if (addcont_count > 0) {
++    if (!addcont_info.empty()) {
+         SystemService::OrbisSystemServiceEvent event{};
+         event.event_type = SystemService::OrbisSystemServiceEventType::EntitlementUpdate;
+         event.service_entitlement_update.userId = 0;
+diff --git a/src/core/libraries/app_content/app_content.h b/src/core/libraries/app_content/app_content.h
+index dd8455d..97048b7 100644
+--- a/src/core/libraries/app_content/app_content.h
++++ b/src/core/libraries/app_content/app_content.h
+@@ -77,7 +77,7 @@ int PS4_SYSV_ABI sceAppContentAddcontMount(u32 service_label,
+                                            const OrbisNpUnifiedEntitlementLabel* entitlement_label,
+                                            OrbisAppContentMountPoint* mount_point);
+ int PS4_SYSV_ABI sceAppContentAddcontShrink();
+-int PS4_SYSV_ABI sceAppContentAddcontUnmount();
++int PS4_SYSV_ABI sceAppContentAddcontUnmount(OrbisAppContentMountPoint* mount_point);
+ int PS4_SYSV_ABI sceAppContentAppParamGetInt(OrbisAppContentAppParamId paramId, s32* value);
+ int PS4_SYSV_ABI sceAppContentAppParamGetString();
+ int PS4_SYSV_ABI sceAppContentDownload0Expand();
+diff --git a/src/core/libraries/app_content/app_content_error.h b/src/core/libraries/app_content/app_content_error.h
+index 58358b6..3217e53 100644
+--- a/src/core/libraries/app_content/app_content_error.h
++++ b/src/core/libraries/app_content/app_content_error.h
+@@ -6,6 +6,7 @@
+ #include "core/libraries/error_codes.h"
+ 
+ // AppContent library
++constexpr int ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED = 0x80D90001;
+ constexpr int ORBIS_APP_CONTENT_ERROR_PARAMETER = 0x80D90002;
+ constexpr int ORBIS_APP_CONTENT_ERROR_BUSY = 0x80D90003;
+ constexpr int ORBIS_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT = 0x80D90007;
+diff --git a/src/emulator.cpp b/src/emulator.cpp
+index 6266e48..cad8dc0 100644
+--- a/src/emulator.cpp
++++ b/src/emulator.cpp
+@@ -29,6 +29,7 @@
+ #include "core/devtools/widget/module_list.h"
+ #include "core/emulator_settings.h"
+ #include "core/emulator_state.h"
++#include "core/file_format/content_info.h"
+ #include "core/file_format/psf.h"
+ #include "core/file_format/trp.h"
+ #include "core/file_sys/fs.h"
+@@ -222,8 +223,25 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     // Certain games may use /hostapp as well such as CUSA001100
+     mnt->Mount(game_folder, "/hostapp", true);
+ 
+-    const auto param_sfo_path = mnt->GetHostPath("/app0/sce_sys/param.sfo");
++    // Additional content dumped or merged into the game or patch folder brings its own param.sfo.
++    // Skip such files, otherwise the game boots with the add-on's title, version and attributes.
++    using HostPathType = Core::FileSys::MntPoints::HostPathType;
++    constexpr std::string_view ParamSfoGuestPath = "/app0/sce_sys/param.sfo";
++    const auto effective_sfo_path = mnt->GetHostPath(ParamSfoGuestPath);
++    std::vector<std::filesystem::path> sfo_candidates{effective_sfo_path};
++    if (!Core::FileSys::MntPoints::ignore_game_patches) {
++        sfo_candidates.push_back(mnt->GetHostPath(ParamSfoGuestPath, nullptr, HostPathType::Patch));
++    }
++    sfo_candidates.push_back(mnt->GetHostPath(ParamSfoGuestPath, nullptr, HostPathType::Base));
++    const auto game_sfo_path = Core::FileFormat::SelectGameParamSfo(sfo_candidates);
++    const auto param_sfo_path = game_sfo_path.value_or(effective_sfo_path);
+     const auto param_sfo_exists = std::filesystem::exists(param_sfo_path);
++    // Set when all that is left is the add-on's file. Only its title id can be trusted.
++    const bool only_addon_sfo = param_sfo_exists && !game_sfo_path.has_value();
++    if (param_sfo_exists && param_sfo_path != effective_sfo_path) {
++        LOG_WARNING(Loader, "Ignoring additional content metadata in {}, using {}",
++                    effective_sfo_path.string(), param_sfo_path.string());
++    }
+ 
+     // Load param.sfo details if it exists
+     std::string id;
+@@ -249,10 +267,21 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+         if (const auto raw_attributes = param_sfo->GetInteger("ATTRIBUTE")) {
+             psf_attributes.raw = *raw_attributes;
+         }
++        if (only_addon_sfo) {
++            LOG_ERROR(Loader,
++                      "{} belongs to additional content ({}) and replaced the game's own file. "
++                      "Reinstall the game and keep add-ons in the addcont folder.",
++                      param_sfo_path.string(), title);
++            title = id;
++            app_version = "Unknown version";
++            fw_version = 0x4700000;
++            psf_attributes.raw = 0;
++        }
+ 
+         // Extract sdk version from pubtool info.
+         std::string_view pubtool_info =
+-            param_sfo->GetString("PUBTOOLINFO").value_or("Unknown value");
++            only_addon_sfo ? std::string_view{}
++                           : param_sfo->GetString("PUBTOOLINFO").value_or("Unknown value");
+         u64 sdk_ver_offset = pubtool_info.find("sdk_ver");
+ 
+         if (sdk_ver_offset == pubtool_info.npos) {
+diff --git a/src/main.cpp b/src/main.cpp
+index 13733ed..a6c937b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -16,17 +16,18 @@
+ #include "common/logging/log.h"
+ #include "common/memory_patcher.h"
+ #include "common/path_util.h"
++#include "common/singleton.h"
+ #include "core/debugger.h"
+ #include "core/emulator_settings.h"
+ #include "core/emulator_state.h"
++#include "core/file_format/pkg_cli.h"
+ #include "core/file_sys/fs.h"
+ #include "core/ipc/ipc.h"
+ #include "core/loader/elf.h"
+ #include "core/user_settings.h"
+-#include "common/singleton.h"
+ #include "emulator.h"
+-#include "input/controller.h"
+ #include "imgui/big_picture/big_picture.h"
++#include "input/controller.h"
+ #ifdef ENABLE_BACHATA_RUNTIME
+ #include "platform/bachata/runtime_client.h"
+ #endif
+@@ -37,12 +38,12 @@
+ #include <sys/sysctl.h>
+ #endif
+ 
++#include <cstdio>
++#include <cstring>
+ #include <signal.h>
+-#include <unistd.h>
+ #include <sys/syscall.h>
+ #include <ucontext.h>
+-#include <cstdio>
+-#include <cstring>
++#include <unistd.h>
+ #ifndef SYS_SECCOMP
+ #define SYS_SECCOMP 1
+ #endif
+@@ -58,7 +59,7 @@
+ static struct sigaction g_old_sigsys_action;
+ // Alternate signal stack so the handler can run even if the crashing thread's
+ // stack is exhausted. SA_ONSTACK (set below) routes the signal here.
+-static std::array<unsigned char, 65536> g_sigsys_altstack alignas(16) {};
++static std::array<unsigned char, 65536> g_sigsys_altstack alignas(16){};
+ 
+ #ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
+ #include "core/fex/fex_guest_engine.h"
+@@ -124,7 +125,8 @@ static void BachataSigsysHandler(int signo, siginfo_t* info, void* uctx) {
+ #endif
+ 
+     char buf[1024];
+-    int len = snprintf(buf, sizeof(buf),
++    int len = snprintf(
++        buf, sizeof(buf),
+         "[Bachata.FEX.SIGSYS] signo=%d\n"
+         "[Bachata.FEX.SIGSYS] code=%d\n"
+         "[Bachata.FEX.SIGSYS] errno=%d\n"
+@@ -135,21 +137,15 @@ static void BachataSigsysHandler(int signo, siginfo_t* info, void* uctx) {
+         "[Bachata.FEX.SIGSYS] host_x8=%lu\n"
+         "[Bachata.FEX.SIGSYS] guest_rip=0x%lx\n"
+         "[Bachata.FEX.SIGSYS] guest_syscall=%s%lu\n"
+-        "[Bachata.FEX.SIGSYS] host_sp=0x%lx host_x0=0x%lx host_x1=0x%lx host_x2=0x%lx host_x3=0x%lx host_x4=0x%lx host_x5=0x%lx host_x29=0x%lx host_x30=0x%lx pid=%d tid=%ld\n",
+-        info ? info->si_signo : signo,
+-        info ? info->si_code : 0,
+-        info ? info->si_errno : 0,
+-        info ? info->si_syscall : -1,
+-        info ? info->si_arch : 0,
+-        info ? (unsigned long)(uintptr_t)info->si_call_addr : 0UL,
+-        (unsigned long)pc,
+-        (unsigned long)x8,
+-        (unsigned long)guest_rip,
+-        have_guest ? "" : "unavailable ",
+-        (unsigned long)guest_syscall,
+-        (unsigned long)sp, (unsigned long)x0, (unsigned long)x1, (unsigned long)x2,
+-        (unsigned long)x3, (unsigned long)x4, (unsigned long)x5, (unsigned long)x29,
+-        (unsigned long)x30, ::getpid(), (long)::syscall(SYS_gettid));
++        "[Bachata.FEX.SIGSYS] host_sp=0x%lx host_x0=0x%lx host_x1=0x%lx host_x2=0x%lx "
++        "host_x3=0x%lx host_x4=0x%lx host_x5=0x%lx host_x29=0x%lx host_x30=0x%lx pid=%d tid=%ld\n",
++        info ? info->si_signo : signo, info ? info->si_code : 0, info ? info->si_errno : 0,
++        info ? info->si_syscall : -1, info ? info->si_arch : 0,
++        info ? (unsigned long)(uintptr_t)info->si_call_addr : 0UL, (unsigned long)pc,
++        (unsigned long)x8, (unsigned long)guest_rip, have_guest ? "" : "unavailable ",
++        (unsigned long)guest_syscall, (unsigned long)sp, (unsigned long)x0, (unsigned long)x1,
++        (unsigned long)x2, (unsigned long)x3, (unsigned long)x4, (unsigned long)x5,
++        (unsigned long)x29, (unsigned long)x30, ::getpid(), (long)::syscall(SYS_gettid));
+ 
+     if (len > 0) {
+         ::write(STDERR_FILENO, buf, static_cast<size_t>(len));
+@@ -159,7 +155,8 @@ static void BachataSigsysHandler(int signo, siginfo_t* info, void* uctx) {
+         if (g_old_sigsys_action.sa_sigaction) {
+             g_old_sigsys_action.sa_sigaction(signo, info, uctx);
+         }
+-    } else if (g_old_sigsys_action.sa_handler != SIG_DFL && g_old_sigsys_action.sa_handler != SIG_IGN) {
++    } else if (g_old_sigsys_action.sa_handler != SIG_DFL &&
++               g_old_sigsys_action.sa_handler != SIG_IGN) {
+         g_old_sigsys_action.sa_handler(signo);
+     } else {
+         signal(signo, SIG_DFL);
+@@ -176,7 +173,7 @@ static void InstallBachataSigsysTrap() {
+     ss.ss_flags = 0;
+     sigaltstack(&ss, nullptr);
+ 
+-    struct sigaction sa{};
++    struct sigaction sa {};
+     sa.sa_sigaction = BachataSigsysHandler;
+     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+     sigemptyset(&sa.sa_mask);
+@@ -226,6 +223,10 @@ int main(int argc, char* argv[]) {
+     std::optional<std::filesystem::path> addGameFolder;
+     std::optional<std::filesystem::path> setAddonFolder;
+     std::optional<std::string> patchFile;
++    std::optional<std::filesystem::path> pkgInfo;
++    std::optional<std::filesystem::path> installPkg;
++    std::optional<std::filesystem::path> pkgGamesDir;
++    std::optional<std::filesystem::path> pkgAddcontDir;
+ 
+     // ---- Options ----
+     app.add_option("-g,--game", gamePath, "Game path or ID");
+@@ -259,6 +260,14 @@ int main(int argc, char* argv[]) {
+     app.add_option("--add-game-folder", addGameFolder)->check(CLI::ExistingDirectory);
+     app.add_option("--set-addon-folder", setAddonFolder)->check(CLI::ExistingDirectory);
+ 
++    app.add_option("--pkg-info", pkgInfo, "Print the metadata of a package as JSON");
++    app.add_option("--install-pkg", installPkg, "Extract a game, patch or add-on package")
++        ->excludes("--pkg-info");
++    app.add_option("--games-dir", pkgGamesDir, "Target of --install-pkg for games and patches")
++        ->check(CLI::ExistingDirectory);
++    app.add_option("--addcont-dir", pkgAddcontDir, "Target of --install-pkg for add-ons")
++        ->check(CLI::ExistingDirectory);
++
+     // ---- Capture args after `--` verbatim ----
+     app.allow_extras();
+     app.parse_complete_callback([&]() {
+@@ -284,6 +293,19 @@ int main(int argc, char* argv[]) {
+         return app.exit(e);
+     }
+ 
++    // Package commands need neither the runtime socket nor the emulator.
++    if (pkgInfo) {
++        return Core::FileFormat::RunPkgInfo(*pkgInfo, std::cout);
++    }
++    if (installPkg) {
++        if (!pkgGamesDir || !pkgAddcontDir) {
++            std::cerr << "--install-pkg needs --games-dir and --addcont-dir\n";
++            return 1;
++        }
++        return Core::FileFormat::RunPkgInstall(*installPkg, *pkgGamesDir, *pkgAddcontDir,
++                                               std::cout);
++    }
++
+ #ifdef ENABLE_BACHATA_RUNTIME
+     auto runtime_client = Platform::Bachata::RuntimeClient::Disabled();
+     if (bachataSocket.has_value()) {
+@@ -480,8 +502,8 @@ int main(int argc, char* argv[]) {
+         !runtime_client.StartInputReader([](const Platform::Bachata::ControllerSnapshot& snapshot) {
+             auto* controllers = Common::Singleton<Input::GameControllers>::Instance();
+             const std::array<int, 6> axes = {
+-                snapshot.left_x,       snapshot.left_y, snapshot.right_x,
+-                snapshot.right_y,      snapshot.left_trigger, snapshot.right_trigger,
++                snapshot.left_x,  snapshot.left_y,       snapshot.right_x,
++                snapshot.right_y, snapshot.left_trigger, snapshot.right_trigger,
+             };
+             auto* controller = (*controllers)[snapshot.slot];
+             controller->ApplyRemoteState(
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 33b8ff6..9f9cb12 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -947,3 +947,47 @@ gtest_discover_tests(shadps4_preset_test
+     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+     DISCOVERY_TIMEOUT 60
+ )
++
++# ===========================================================================
++# param.sfo selection, additional content discovery and package reader
++# ===========================================================================
++
++add_executable(shadps4_content_info_test
++    ${CMAKE_SOURCE_DIR}/src/core/file_format/content_info.cpp
++    ${CMAKE_SOURCE_DIR}/src/core/file_format/pkg.cpp
++    ${CMAKE_SOURCE_DIR}/src/core/file_format/psf.cpp
++    ${CMAKE_SOURCE_DIR}/src/core/emulator_settings.cpp
++    ${CMAKE_SOURCE_DIR}/src/core/emulator_state.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/aes_xts.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/io_file.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/path_util.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/assert.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/error.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/string_util.cpp
++    ${CMAKE_SOURCE_DIR}/src/common/logging/log.cpp
++    stubs/common_stub.cpp
++    stubs/core_stub.cpp
++    stubs/scm_rev_stub.cpp
++    stubs/sdl_stub.cpp
++    file_format/test_content_info.cpp
++)
++target_include_directories(shadps4_content_info_test PRIVATE
++    ${CMAKE_SOURCE_DIR}/src
++    ${CMAKE_SOURCE_DIR}
++    ${CMAKE_SOURCE_DIR}/tests
++)
++target_compile_features(shadps4_content_info_test PRIVATE cxx_std_23)
++target_compile_definitions(shadps4_content_info_test PRIVATE BOOST_ASIO_STANDALONE)
++target_link_libraries(shadps4_content_info_test PRIVATE
++    GTest::gtest_main
++    fmt::fmt
++    nlohmann_json::nlohmann_json
++    SDL3::SDL3
++    spdlog::spdlog
++    toml11::toml11
++    ZLIB::ZLIB
++)
++gtest_discover_tests(shadps4_content_info_test
++    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
++    DISCOVERY_TIMEOUT 60
++)
+diff --git a/tests/file_format/test_content_info.cpp b/tests/file_format/test_content_info.cpp
+new file mode 100644
+index 0000000..8b5a595
+--- /dev/null
++++ b/tests/file_format/test_content_info.cpp
+@@ -0,0 +1,158 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <fstream>
++#include <gtest/gtest.h>
++
++#include "common/aes.h"
++#include "common/aes_xts.h"
++#include "core/file_format/content_info.h"
++#include "core/file_format/pkg.h"
++#include "core/file_format/psf.h"
++
++namespace fs = std::filesystem;
++using namespace Core::FileFormat;
++
++class ContentInfoTest : public ::testing::Test {
++protected:
++    void SetUp() override {
++        root = fs::temp_directory_path() /
++               ("content_info_" +
++                std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
++        fs::remove_all(root);
++        fs::create_directories(root);
++    }
++    void TearDown() override {
++        fs::remove_all(root);
++    }
++    fs::path WriteSfo(const fs::path& folder, std::string category, std::string content_id) {
++        const auto path = root / folder / "sce_sys/param.sfo";
++        fs::create_directories(path.parent_path());
++        PSF psf;
++        psf.AddString("CATEGORY", std::move(category));
++        psf.AddString("CONTENT_ID", std::move(content_id));
++        EXPECT_TRUE(psf.Encode(path));
++        return path;
++    }
++    void WriteText(const fs::path& path, std::string_view data) {
++        fs::create_directories((root / path).parent_path());
++        std::ofstream(root / path, std::ios::binary) << data;
++    }
++    fs::path root;
++};
++
++constexpr auto GameId = "EP9000-CUSA01073_00-RCPS400000000000";
++constexpr auto DlcId = "EP9000-CUSA01073_00-RCBOUNCERWEAPON0";
++
++TEST_F(ContentInfoTest, AddonMetadataNeverWinsOverTheGame) {
++    const auto dlc = WriteSfo("CUSA01073-patch", "ac", DlcId);
++    const auto game = WriteSfo("CUSA01073", "gd", GameId);
++    EXPECT_EQ(SelectGameParamSfo(std::array{dlc, game}), game);
++}
++
++TEST_F(ContentInfoTest, PatchMetadataIsUsedWhenTheBaseFileWasReplaced) {
++    const auto dlc = WriteSfo("CUSA01073", "ac", DlcId);
++    const auto patch = WriteSfo("CUSA01073-patch", "gp", GameId);
++    EXPECT_EQ(SelectGameParamSfo(std::array{dlc, patch}), patch);
++    EXPECT_EQ(SelectGameParamSfo(std::array{patch, dlc}), patch);
++    EXPECT_EQ(SelectGameParamSfo(std::array{dlc, dlc}), std::nullopt);
++}
++
++TEST_F(ContentInfoTest, HomebrewWithoutCategoryStillBoots) {
++    const auto homebrew = WriteSfo("HB", "", GameId);
++    EXPECT_EQ(SelectGameParamSfo(std::array{homebrew}), homebrew);
++}
++
++TEST_F(ContentInfoTest, MissingAndDamagedFilesAreSkipped) {
++    WriteText("empty.sfo", "");
++    WriteText("junk.sfo", std::string(64, 'x'));
++    const auto good = WriteSfo("game", "gd", GameId);
++    auto bytes = std::string(fs::file_size(good), '\0');
++    std::ifstream(good, std::ios::binary).read(bytes.data(), bytes.size());
++    const auto game = SelectGameParamSfo(
++        std::array{root / "none.sfo", root / "empty.sfo", root / "junk.sfo", fs::path{}, good});
++    EXPECT_EQ(game, good);
++    // No truncation or single damaged byte may crash the parser.
++    for (size_t size = 0; size < bytes.size(); ++size) {
++        PSF psf;
++        (void)psf.Open(std::vector<u8>(bytes.begin(), bytes.begin() + size));
++    }
++    for (size_t i = 4; i < bytes.size(); ++i) {
++        auto damaged = std::vector<u8>(bytes.begin(), bytes.end());
++        damaged[i] ^= 0xFF;
++        PSF psf;
++        (void)psf.Open(damaged);
++    }
++}
++
++TEST_F(ContentInfoTest, ScanFindsOnlyAddons) {
++    WriteSfo("addcont/b", "ac", "EP9000-CUSA01073_00-BBBBBBBBBBBBBBBB");
++    WriteSfo("addcont/a", "ac", "EP9000-CUSA01073_00-AAAAAAAAAAAAAAAA");
++    WriteSfo("addcont/copy", "ac", "EP9000-CUSA01073_00-AAAAAAAAAAAAAAAA");
++    WriteSfo("addcont/game", "gd", GameId);
++    WriteSfo("addcont/short", "ac", "EP9000");
++    fs::create_directories(root / "addcont/empty");
++    WriteText("addcont/file.txt", "x");
++    WriteText("addcont/b/sce_sys/license.info", std::string(0x30, '\0') + "0123456789abcdef");
++    const auto found = ScanAddcontFolders(root / "addcont");
++    ASSERT_EQ(found.size(), 2);
++    EXPECT_EQ(found[0].label, "AAAAAAAAAAAAAAAA");
++    EXPECT_EQ(found[0].path.filename(), "a");
++    EXPECT_FALSE(found[0].key.has_value());
++    EXPECT_EQ(found[1].label, "BBBBBBBBBBBBBBBB");
++    ASSERT_TRUE(found[1].key.has_value());
++    EXPECT_EQ((*found[1].key)[0], '0');
++    EXPECT_TRUE(ScanAddcontFolders(root / "missing").empty());
++}
++
++TEST_F(ContentInfoTest, PkgRejectsOtherFiles) {
++    Pkg pkg;
++    EXPECT_EQ(pkg.Open(root / "missing.pkg"), PkgError::CannotOpen);
++    WriteText("a.pkg", "not a package");
++    EXPECT_EQ(pkg.Open(root / "a.pkg"), PkgError::NotAPkg);
++    WriteText("b.pkg", "\x7F"
++                       "CNT");
++    EXPECT_EQ(pkg.Open(root / "b.pkg"), PkgError::Truncated);
++}
++
++TEST(AesXts, RoundTripsThroughEveryImplementation) {
++    std::array<u8, 16> data_key, tweak_key;
++    for (u8 i = 0; i < 16; ++i) {
++        data_key[i] = i * 7;
++        tweak_key[i] = 0xA0 + i;
++    }
++    std::vector<u8> plain(Common::AesXtsDecryptor::SectorSize * 3);
++    for (size_t i = 0; i < plain.size(); ++i) {
++        plain[i] = static_cast<u8>(i * 31 + (i >> 8));
++    }
++    // Straightforward XTS encryption following IEEE 1619.
++    auto cipher = plain;
++    const auto data_keys = aes::detail::expand_key(data_key.data(), 16);
++    const auto tweak_keys = aes::detail::expand_key(tweak_key.data(), 16);
++    for (size_t sector = 0; sector < 3; ++sector) {
++        u8 tweak[16]{static_cast<u8>(sector + 16)};
++        aes::detail::encrypt_state(tweak_keys, tweak, tweak);
++        for (size_t i = 0; i < 0x1000; i += 16) {
++            u8* const block = &cipher[sector * 0x1000 + i];
++            aes::detail::xor_data(block, tweak);
++            aes::detail::encrypt_state(data_keys, block, block);
++            aes::detail::xor_data(block, tweak);
++            u8 carry = 0;
++            for (u8& byte : tweak) {
++                const u8 next = byte >> 7;
++                byte = static_cast<u8>(byte << 1 | carry);
++                carry = next;
++            }
++            tweak[0] ^= carry * 0x87;
++        }
++    }
++    Common::AesXtsDecryptor xts(data_key, tweak_key);
++    RecordProperty("hardware", xts.UsesHardware());
++    auto first = cipher;
++    xts.DecryptSectors(first, 16);
++    EXPECT_EQ(first, plain);
++    xts.DisableHardware();
++    auto second = cipher;
++    xts.DecryptSectors(second, 16);
++    EXPECT_EQ(second, plain);
++}
