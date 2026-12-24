@@ -1,4 +1,4 @@
-From c51d82f2650a92c9a41f62e7a111ee4b301b2589 Mon Sep 17 00:00:00 2001
+From 42c0e744b3820c7969be67a0066122ee76e3879c Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 20:16:26 +0000
 Subject: [PATCH] Accept small opaque values as thread arguments, log what a
@@ -14,28 +14,25 @@ the HLE function it is inside of.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01BxxEDRzgpTunqah2BwAKBb
 ---
- CMakeLists.txt                         |  2 +
- src/core/guest_cpu/fex_hle_bridge.cpp  |  2 +
- src/core/guest_cpu/hle_activity.cpp    | 69 +++++++++++++++++++
- src/core/guest_cpu/hle_activity.h      | 43 ++++++++++++
- src/core/guest_cpu/hle_call_adapter.h  |  5 +-
- src/core/libraries/videoout/driver.cpp | 43 ++++++++++++
- tests/CMakeLists.txt                   | 22 +++++++
- tests/core/test_hle_call_adapter.cpp   | 91 ++++++++++++++++++++++++++
- 8 files changed, 276 insertions(+), 1 deletion(-)
- create mode 100644 src/core/guest_cpu/hle_activity.cpp
+ CMakeLists.txt                         |   1 +
+ src/core/guest_cpu/fex_hle_bridge.cpp  |   2 +
+ src/core/guest_cpu/hle_activity.h      | 104 +++++++++++++++++++++++++
+ src/core/guest_cpu/hle_call_adapter.h  |   5 +-
+ src/core/libraries/videoout/driver.cpp |  43 ++++++++++
+ tests/CMakeLists.txt                   |  21 +++++
+ tests/core/test_hle_call_adapter.cpp   |  87 +++++++++++++++++++++
+ 7 files changed, 262 insertions(+), 1 deletion(-)
  create mode 100644 src/core/guest_cpu/hle_activity.h
  create mode 100644 tests/core/test_hle_call_adapter.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1d4edf8..1b79895 100644
+index 1d4edf8..aa1387f 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1011,6 +1011,8 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1011,6 +1011,7 @@ if (ENABLE_FEX_GUEST_CPU)
          src/core/guest_cpu/fex_hle_bridge.cpp
          src/core/guest_cpu/fex_hle_bridge.h
          src/core/guest_cpu/guest_callback.h
-+        src/core/guest_cpu/hle_activity.cpp
 +        src/core/guest_cpu/hle_activity.h
          src/core/guest_cpu/hle_call_adapter.cpp
          src/core/guest_cpu/hle_call_adapter.h
@@ -60,128 +57,114 @@ index 9c9ac6b..07d48c8 100644
      const auto result = adapter->Invoke(frame);
      if (const auto* failure = std::get_if<HleCallFailure>(&result)) {
          if (trace) {
-diff --git a/src/core/guest_cpu/hle_activity.cpp b/src/core/guest_cpu/hle_activity.cpp
-new file mode 100644
-index 0000000..5dcda80
---- /dev/null
-+++ b/src/core/guest_cpu/hle_activity.cpp
-@@ -0,0 +1,69 @@
-+// SPDX-License-Identifier: MIT
-+
-+#include "hle_activity.h"
-+
-+#include "common/thread.h"
-+
-+#include <mutex>
-+
-+namespace Core::GuestCpu {
-+namespace {
-+
-+std::mutex threads_mutex;
-+struct ThreadEntry;
-+std::vector<ThreadEntry*> threads;
-+
-+struct ThreadEntry {
-+    HleThreadActivity activity;
-+    std::string name;
-+
-+    ThreadEntry() : name{Common::GetCurrentThreadName()} {
-+        std::scoped_lock lock{threads_mutex};
-+        threads.push_back(this);
-+    }
-+
-+    ~ThreadEntry() {
-+        std::scoped_lock lock{threads_mutex};
-+        std::erase(threads, this);
-+    }
-+};
-+
-+HleThreadActivity& CurrentActivity() {
-+    thread_local ThreadEntry entry;
-+    return entry.activity;
-+}
-+
-+} // namespace
-+
-+HleActivityScope::HleActivityScope(const HleCallAdapter& adapter, u64 first_argument)
-+    : activity{CurrentActivity()}, previous{activity.current.load(std::memory_order_relaxed)},
-+      previous_argument{activity.first_argument.load(std::memory_order_relaxed)} {
-+    activity.first_argument.store(first_argument, std::memory_order_relaxed);
-+    activity.current.store(&adapter, std::memory_order_relaxed);
-+    // Only this thread writes, so no atomic read-modify-write is needed.
-+    activity.calls.store(activity.calls.load(std::memory_order_relaxed) + 1,
-+                         std::memory_order_relaxed);
-+}
-+
-+HleActivityScope::~HleActivityScope() {
-+    activity.current.store(previous, std::memory_order_relaxed);
-+    activity.first_argument.store(previous_argument, std::memory_order_relaxed);
-+}
-+
-+std::vector<HleThreadSnapshot> SnapshotHleActivity() {
-+    std::scoped_lock lock{threads_mutex};
-+    std::vector<HleThreadSnapshot> result;
-+    result.reserve(threads.size());
-+    for (const ThreadEntry* entry : threads) {
-+        const auto* call = entry->activity.current.load(std::memory_order_relaxed);
-+        result.push_back({
-+            .thread = entry->name,
-+            .call = call != nullptr ? std::string{call->Name()} : std::string{},
-+            .first_argument = entry->activity.first_argument.load(std::memory_order_relaxed),
-+            .calls = entry->activity.calls.load(std::memory_order_relaxed),
-+        });
-+    }
-+    return result;
-+}
-+
-+} // namespace Core::GuestCpu
 diff --git a/src/core/guest_cpu/hle_activity.h b/src/core/guest_cpu/hle_activity.h
 new file mode 100644
-index 0000000..436e3ec
+index 0000000..3d7bb73
 --- /dev/null
 +++ b/src/core/guest_cpu/hle_activity.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,104 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
 +#include "hle_call_adapter.h"
 +
 +#include <atomic>
++#include <mutex>
 +#include <string>
 +#include <vector>
++#include <pthread.h>
 +
++// Header-only, because the bridge that uses it is also built into the standalone FEX probes.
 +namespace Core::GuestCpu {
++
++struct HleThreadSnapshot {
++    std::string thread; ///< Linux cuts thread names at 15 characters
++    std::string call;   ///< HLE function the thread is inside of, empty while it runs guest code
++    u64 first_argument{};
++    u64 calls{};
++};
++
++namespace detail {
 +
 +/// What one guest thread is doing, kept cheap enough to update on every HLE call.
 +struct HleThreadActivity {
 +    std::atomic<const HleCallAdapter*> current{};
 +    std::atomic<u64> first_argument{};
 +    std::atomic<u64> calls{};
++    std::string name;
++
++    HleThreadActivity();
++    ~HleThreadActivity();
 +};
++
++inline std::mutex activity_mutex;
++inline std::vector<HleThreadActivity*> activities;
++
++inline HleThreadActivity::HleThreadActivity() {
++    char buffer[16]{};
++    if (pthread_getname_np(pthread_self(), buffer, sizeof(buffer)) == 0) {
++        name = buffer;
++    }
++    std::scoped_lock lock{activity_mutex};
++    activities.push_back(this);
++}
++
++inline HleThreadActivity::~HleThreadActivity() {
++    std::scoped_lock lock{activity_mutex};
++    std::erase(activities, this);
++}
++
++inline HleThreadActivity& CurrentActivity() {
++    thread_local HleThreadActivity activity;
++    return activity;
++}
++
++} // namespace detail
 +
 +/// Marks the calling thread as being inside an HLE call. Calls can nest through guest callbacks.
 +class HleActivityScope final {
 +public:
-+    HleActivityScope(const HleCallAdapter& adapter, u64 first_argument);
-+    ~HleActivityScope();
++    HleActivityScope(const HleCallAdapter& adapter, u64 first_argument)
++        : activity{detail::CurrentActivity()},
++          previous{activity.current.load(std::memory_order_relaxed)},
++          previous_argument{activity.first_argument.load(std::memory_order_relaxed)} {
++        activity.first_argument.store(first_argument, std::memory_order_relaxed);
++        activity.current.store(&adapter, std::memory_order_relaxed);
++        // Only this thread writes, so no atomic read-modify-write is needed.
++        activity.calls.store(activity.calls.load(std::memory_order_relaxed) + 1,
++                             std::memory_order_relaxed);
++    }
++
++    ~HleActivityScope() {
++        activity.current.store(previous, std::memory_order_relaxed);
++        activity.first_argument.store(previous_argument, std::memory_order_relaxed);
++    }
++
 +    HleActivityScope(const HleActivityScope&) = delete;
 +    HleActivityScope& operator=(const HleActivityScope&) = delete;
 +
 +private:
-+    HleThreadActivity& activity;
++    detail::HleThreadActivity& activity;
 +    const HleCallAdapter* previous;
 +    u64 previous_argument;
 +};
 +
-+struct HleThreadSnapshot {
-+    std::string thread;
-+    std::string call; ///< HLE function the thread is inside of, empty while it runs guest code
-+    u64 first_argument{};
-+    u64 calls{};
-+};
-+
 +/// Every live thread that made at least one HLE call.
-+[[nodiscard]] std::vector<HleThreadSnapshot> SnapshotHleActivity();
++[[nodiscard]] inline std::vector<HleThreadSnapshot> SnapshotHleActivity() {
++    std::scoped_lock lock{detail::activity_mutex};
++    std::vector<HleThreadSnapshot> result;
++    result.reserve(detail::activities.size());
++    for (const auto* activity : detail::activities) {
++        const auto* call = activity->current.load(std::memory_order_relaxed);
++        result.push_back({
++            .thread = activity->name,
++            .call = call != nullptr ? std::string{call->Name()} : std::string{},
++            .first_argument = activity->first_argument.load(std::memory_order_relaxed),
++            .calls = activity->calls.load(std::memory_order_relaxed),
++        });
++    }
++    return result;
++}
 +
 +} // namespace Core::GuestCpu
 diff --git a/src/core/guest_cpu/hle_call_adapter.h b/src/core/guest_cpu/hle_call_adapter.h
@@ -297,10 +280,10 @@ index df6df10..2c231b1 100644
              }
          }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index d09b28d..8ce3efa 100644
+index d09b28d..e89b109 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -546,6 +546,28 @@ gtest_discover_tests(shadps4_hle_trace_test
+@@ -546,6 +546,27 @@ gtest_discover_tests(shadps4_hle_trace_test
      DISCOVERY_TIMEOUT 60
  )
  
@@ -309,7 +292,6 @@ index d09b28d..8ce3efa 100644
 +# ===========================================================================
 +
 +add_executable(shadps4_hle_call_adapter_test
-+    ${CMAKE_SOURCE_DIR}/src/core/guest_cpu/hle_activity.cpp
 +    ${CMAKE_SOURCE_DIR}/src/core/guest_cpu/hle_call_adapter.cpp
 +    core/test_hle_call_adapter.cpp
 +)
@@ -331,10 +313,10 @@ index d09b28d..8ce3efa 100644
  # ===========================================================================
 diff --git a/tests/core/test_hle_call_adapter.cpp b/tests/core/test_hle_call_adapter.cpp
 new file mode 100644
-index 0000000..74d975d
+index 0000000..e7ab5c8
 --- /dev/null
 +++ b/tests/core/test_hle_call_adapter.cpp
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,87 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -343,15 +325,10 @@ index 0000000..74d975d
 +#include <string>
 +#include <thread>
 +#include <gtest/gtest.h>
++#include <pthread.h>
 +
 +#include "core/guest_cpu/hle_activity.h"
 +#include "core/guest_cpu/hle_call_adapter.h"
-+
-+namespace Common {
-+std::string GetCurrentThreadName() {
-+    return "test thread";
-+}
-+} // namespace Common
 +
 +namespace {
 +
@@ -408,6 +385,7 @@ index 0000000..74d975d
 +    std::latch ready{1};
 +    std::latch finish{1};
 +    std::thread worker{[&] {
++        pthread_setname_np(pthread_self(), "test thread");
 +        const HleActivityScope first{*outer, 0x1234};
 +        { const HleActivityScope nested{*inner, 1}; }
 +        ready.count_down();
