@@ -147,10 +147,14 @@ jobs:
             echo "::warning title=İmza yok::YASMIN_IMZA tanımlı değil. APK geçici bir imzayla derleniyor, kurulu Yasmin'in üstüne kurulamaz."
             exit 0
           fi
-          mkdir -p ~/.android
-          base64 -d <<< "$IMZA" > ~/.android/debug.keystore
-          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey > /dev/null ||
-            { echo "::error::YASMIN_IMZA geçerli bir imza dosyası değil."; exit 1; }
+          # Klasör açıkça verilir: makinede XDG_CONFIG_HOME tanımlı olduğundan Gradle ~/.android'e bakmıyor.
+          klasor="$RUNNER_TEMP/android"
+          mkdir -p "$klasor"
+          base64 -d <<< "$IMZA" > "$klasor/debug.keystore"
+          ozet=$(keytool -exportcert -keystore "$klasor/debug.keystore" -storepass android -alias androiddebugkey |
+            sha256sum | cut -d' ' -f1) || { echo "::error::YASMIN_IMZA geçerli bir imza dosyası değil."; exit 1; }
+          echo "ANDROID_USER_HOME=$klasor" >> "$GITHUB_ENV"
+          echo "BEKLENEN_IMZA=$ozet" >> "$GITHUB_ENV"
 
       - name: Test et ve derle
         working-directory: app/android/BachataS4
@@ -164,13 +168,18 @@ jobs:
           node app/runtime/tests/verify-bundled-turnip.mjs "$apk"
           araclar="$ANDROID_HOME/build-tools/36.0.0"
           surum=$("$araclar/aapt2" dump badging "$apk" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
+          imza=$("$araclar/apksigner" verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p')
+          if [[ -n "${BEKLENEN_IMZA:-}" && "$imza" != "$BEKLENEN_IMZA" ]]; then
+            echo "::error::APK, YASMIN_IMZA ile imzalanmamış."
+            exit 1
+          fi
           mkdir -p cikti
           cp "$apk" "cikti/Yasmin-$surum.apk"
           {
             echo "### Yasmin $surum"
             echo "- Boyut: $(du -m "$apk" | cut -f1) MB"
             echo "- SHA-256: \`$(sha256sum "$apk" | cut -d' ' -f1)\`"
-            echo "- İmza: \`$("$araclar/apksigner" verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p')\`"
+            echo "- İmza: \`$imza\`"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "surum=$surum" >> "$GITHUB_OUTPUT"
 
