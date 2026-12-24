@@ -86,5 +86,11 @@ Eksikler: kumanda titreşimi ve hareket algılayıcısı ayarları saklanır, em
 - Çekirdek yamaları birlikte ARM64 olarak derlendi ve bağlandı (clang 19, FEX açık). Örnek oyun, güncelleme ve eklenti ARM64 öykünücüsünde doğru klasörlere kuruldu.
 - Uygulamanın 343 birim testi geçti. İki sürüm türü (F-Droid, Play) derlendi.
 - Uygulamanın tamamı Robolectric üzerinde açıldı: ekranlar arası gezinti, yön tuşları, başlatma, oyun içi menü, çökme, yeniden başlatma ve temiz çıkış denendi.
-- F-Droid hata ayıklama APK'sı yerel kitaplıklarıyla üretildi, ama **oyun açamaz**: içinde `assets/runtime/runtime.zip` yok. Bu paket yeni çekirdeği, Box64/FEX'i ve Debian ortamını taşır; `runtime/scripts` ile ayrıca üretilmelidir.
-- **Telefonda hiçbir şey denenmedi.** FPS kazancı, Adreno turbo, renk düzeltmesi ve gerçek oyun paketleri cihazda sınanmalı.
+- Çalışma paketi üretildi (535 dosya): ARM64 ve x86_64 çekirdek, Box64, Vortek istemcisi, Ubuntu 24.04 kitaplıkları (glibc 2.39). Uygulamanın kendi kurucusu paketi kurdu, bütün özetler tuttu, ilk açılış ekranı "Her şey hazır" dedi.
+- Paket ARM64 öykünücüsünde (QEMU, Cortex-A76) uygulamanın kullandığı komutla çalıştırıldı. OpenOrbis ile derlenen gerçek bir PS4 programı FEX üzerinden açıldı ve yazılımsal Vulkan ile ekrana kare bastı.
+- Elle kırmızı/mavi takası aynı sahnede denendi: kırmızı görüntü maviye döndü. Android'in ekran sunucusu pikselleri ters okuduğu için çekirdek önceden çevirir; sıradan X sunucusunda bu yüzden ters görünür.
+- Box64, x86_64 deneme programını çalıştırdı. x86_64 çekirdek derlendi, ama Box64 ile oyun açılışı denenmedi.
+- QEMU 8.2.2, `STLUR` komutunda eksi konumu yanlış hesaplıyor. Bu komutu kullanan işlemci modellerinde (A710, max) örnek program bu yüzden çöküyor; hata öykünücünün.
+- FEX'in kendi sınaması Cortex-A710 modelinde geçti, A76 modelinde `Bus error` ile durdu. Sistemin kendi kitaplıklarıyla da aynı oluyor; nedeni bulunmadı.
+- APK: `com.yasmin.s4`, 175 MB. Orijinal Bachata ile yan yana kurulur, onun oyunlarını görmez.
+- **Telefonda hiçbir şey denenmedi.** FPS kazancı, Adreno turbo, Turnip sürücüleri, Android'deki renkler ve gerçek oyun paketleri cihazda sınanmalı.
