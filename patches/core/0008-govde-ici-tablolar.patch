@@ -1,0 +1,115 @@
+From 45c519fe1695ae0386967895d6bc723be00ef25b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 20:51:55 +0000
+Subject: [PATCH] Fold additions with carry, so that tables next to shader code
+ are found
+
+S_ADDC_U32 became an addition with carry (#5030), which constant propagation
+did not know. The address of a table that a shader reaches from its program
+counter was then only half constant. Sharp tracking took the constant half for
+an instruction and read stray memory: it bound nothing or crashed.
+
+A sharp that is partly constant for another reason is now bound as null.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BxxEDRzgpTunqah2BwAKBb
+---
+ .../ir/passes/constant_propagation_pass.cpp   | 22 +++++++++++++++++++
+ .../ir/passes/resource_tracking_pass.cpp      | 13 +++++++----
+ 2 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/src/shader_recompiler/ir/passes/constant_propagation_pass.cpp b/src/shader_recompiler/ir/passes/constant_propagation_pass.cpp
+index 4926ad3..bd64b1b 100644
+--- a/src/shader_recompiler/ir/passes/constant_propagation_pass.cpp
++++ b/src/shader_recompiler/ir/passes/constant_propagation_pass.cpp
+@@ -244,6 +244,24 @@ void FoldAdd(IR::Block& block, IR::Inst& inst) {
+     }
+ }
+ 
++void FoldAddCarry(IR::Block& block, IR::Inst& inst) {
++    const IR::Value lhs{inst.Arg(0)};
++    const IR::Value rhs{inst.Arg(1)};
++    const auto is_zero = [](const IR::Value& value) {
++        return value.IsImmediate() && value.U32() == 0;
++    };
++    IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
++    if (lhs.IsImmediate() && rhs.IsImmediate()) {
++        const u64 sum = u64{lhs.U32()} + rhs.U32();
++        inst.ReplaceUsesWithAndRemove(
++            ir.CompositeConstruct(ir.Imm32(u32(sum)), ir.Imm32(u32(sum >> 32))));
++    } else if (is_zero(rhs)) {
++        inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(IR::U32{lhs}, ir.Imm32(0U)));
++    } else if (is_zero(lhs)) {
++        inst.ReplaceUsesWithAndRemove(ir.CompositeConstruct(IR::U32{rhs}, ir.Imm32(0U)));
++    }
++}
++
+ template <typename T>
+ void FoldMul(IR::Block& block, IR::Inst& inst) {
+     if (!FoldCommutative<T>(inst, [](T a, T b) { return a * b; })) {
+@@ -321,6 +339,10 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
+     switch (inst.GetOpcode()) {
+     case IR::Opcode::IAdd32:
+         return FoldAdd<u32>(block, inst);
++    case IR::Opcode::IAddCarry32:
++        // Shaders add to the program counter to find tables next to their code. The sharps of those
++        // tables are only recognized when their address is constant.
++        return FoldAddCarry(block, inst);
+     case IR::Opcode::ISub32:
+         FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a - b; });
+         return;
+diff --git a/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp b/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp
+index bc506d1..53ca719 100644
+--- a/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp
+@@ -332,7 +332,7 @@ std::pair<const IR::Inst*, bool> TryDisableAnisoLod0(const IR::Inst* inst) {
+     //  s_cselect_b32 s0, s1, s12
+     // is used to disable anisotropy in the sampler if the sampled texture doesn't have mips
+ 
+-    if (inst->GetOpcode() != IR::Opcode::SelectU32) {
++    if (inst == nullptr || inst->GetOpcode() != IR::Opcode::SelectU32) {
+         return not_found;
+     }
+ 
+@@ -475,6 +475,11 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
+ 
+ SharpLocation TrackSharp(const IR::Inst* inst, const IR::Block& current_parent,
+                          Descriptors& descriptors, u32 pc = 0) {
++    if (inst == nullptr) {
++        LOG_ERROR(Render_Recompiler,
++                  "BACHATA_SHARP sharp is partly constant, binding a null resource pc={:#x}", pc);
++        return descriptors.NullSharp();
++    }
+     auto sources = FindSharpSources(inst, pc);
+     if (sources.empty()) {
+         LOG_ERROR(Render_Recompiler,
+@@ -546,7 +551,7 @@ void PatchBufferSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
+         });
+     } else {
+         // Normal buffer resource.
+-        IR::Inst* buffer_handle = handle->Arg(0).InstRecursive();
++        IR::Inst* buffer_handle = handle->Arg(0).TryInstRecursive();
+         const auto inst_info = inst.Flags<IR::BufferInstInfo>();
+         const auto sharp_idx = TrackSharp(buffer_handle, block, descriptors, inst_info.pc);
+         const auto buffer = info.ReadUdSharp<AmdGpu::Buffer>(sharp_idx);
+@@ -570,7 +575,7 @@ void PatchImageSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
+                      const Profile& profile) {
+     // Read image sharp.
+     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
+-    const IR::Inst* image_handle = inst.Arg(0).InstRecursive();
++    const IR::Inst* image_handle = inst.Arg(0).TryInstRecursive();
+     const auto tsharp = TrackSharp(image_handle, block, descriptors, inst_info.pc);
+     const bool is_atomic = IsImageAtomicInstruction(inst);
+     const bool is_written = inst.GetOpcode() == IR::Opcode::ImageWrite || is_atomic;
+@@ -679,7 +684,7 @@ void PatchImageSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
+         } else {
+             // Normal sampler resource.
+             const auto& [sampler_handle, disable_aniso] =
+-                TryDisableAnisoLod0(sampler->Arg(0).InstRecursive());
++                TryDisableAnisoLod0(sampler->Arg(0).TryInstRecursive());
+             const auto ssharp = TrackSharp(sampler_handle, block, descriptors, inst_info.pc);
+             sampler_binding = descriptors.Add(SamplerResource{
+                 .sharp_idx = ssharp,
+-- 
+2.43.0
+

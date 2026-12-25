@@ -1,0 +1,170 @@
+From e402760e4c4208ce878019432932545499b8dd60 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 20:51:55 +0000
+Subject: [PATCH] Take the touch buttons off the screen when they are switched
+ off
+
+They were only made transparent, but the shadow of their labels stayed opaque
+black. They also still took touches: a hidden PS button opened the menu. The
+label shadow now follows the opacity of the buttons.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BxxEDRzgpTunqah2BwAKBb
+---
+ .../android/feature/session/SessionScreen.kt  | 26 ++++++++++---------
+ .../controller/FixedControllerOverlay.kt      |  7 +----
+ .../session/controller/GlassButtonRenderer.kt | 14 +++++-----
+ 3 files changed, 22 insertions(+), 25 deletions(-)
+
+diff --git a/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/SessionScreen.kt b/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/SessionScreen.kt
+index ddcc247..21b3c1e 100644
+--- a/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/SessionScreen.kt
++++ b/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/SessionScreen.kt
+@@ -147,18 +147,20 @@ fun SessionScreen(
+ 
+     Box(Modifier.fillMaxSize().background(Color.Black)) {
+         AndroidView(modifier = Modifier.fillMaxSize(), factory = ::gameSurface)
+-        FixedControllerOverlay(
+-            layout = touchLayout,
+-            faded = !overlay.touchControls || !running,
+-            onSnapshot = { snapshot ->
+-                if ((snapshot.buttons and Ps4Button.PS) != 0L && running) menu = true
+-                if (menu) {
+-                    ManagedSession.submitController(ControllerSnapshot.Neutral)
+-                } else if (overlay.touchControls && !GamepadInputManager.hasPhysicalController) {
+-                    ManagedSession.submitController(snapshot)
+-                }
+-            },
+-        )
++        // Not there at all when switched off, so that hidden buttons neither show nor react.
++        if (overlay.touchControls && running) {
++            FixedControllerOverlay(
++                layout = touchLayout,
++                onSnapshot = { snapshot ->
++                    if ((snapshot.buttons and Ps4Button.PS) != 0L) menu = true
++                    if (menu) {
++                        ManagedSession.submitController(ControllerSnapshot.Neutral)
++                    } else if (!GamepadInputManager.hasPhysicalController) {
++                        ManagedSession.submitController(snapshot)
++                    }
++                },
++            )
++        }
+         if (overlay.fps && running) {
+             Text(
+                 "%.0f FPS · %.1f ms · RAM %.1f / %.1f GB".format(
+diff --git a/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/FixedControllerOverlay.kt b/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/FixedControllerOverlay.kt
+index 223d593..99521eb 100644
+--- a/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/FixedControllerOverlay.kt
++++ b/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/FixedControllerOverlay.kt
+@@ -46,7 +46,6 @@ import androidx.compose.ui.viewinterop.AndroidView
+ fun FixedControllerOverlay(
+     modifier: Modifier = Modifier,
+     layout: TouchLayout = TouchLayout(),
+-    faded: Boolean = false,
+     onSnapshot: (ControllerSnapshot) -> Unit,
+ ) {
+     val state = remember(layout) { TouchControllerState(layout) }
+@@ -92,14 +91,12 @@ fun FixedControllerOverlay(
+                 GlassOverlayView(ctx).apply {
+                     this.layout = layout
+                     this.snapshot = snapshot
+-                    this.faded = faded
+                     this.onMotion = { event -> applyMotion(event, width, height) }
+                 }
+             },
+             update = { view ->
+                 view.layout = layout
+                 view.snapshot = snapshot
+-                view.faded = faded
+                 view.onMotion = { event -> applyMotion(event, view.width, view.height) }
+                 view.invalidate()
+             }
+@@ -158,7 +155,6 @@ private class GlassOverlayView(context: Context) : View(context) {
+ 
+     var layout: TouchLayout = TouchLayout()
+     var snapshot: ControllerSnapshot = ControllerSnapshot.Neutral
+-    var faded: Boolean = false
+     var onMotion: ((MotionEvent) -> Boolean)? = null
+ 
+     override fun onTouchEvent(event: MotionEvent): Boolean {
+@@ -168,8 +164,7 @@ private class GlassOverlayView(context: Context) : View(context) {
+     override fun onDraw(canvas: AndroidCanvas) {
+         super.onDraw(canvas)
+         val densityScale = min(width / 1920f, height / 1080f)
+-        val renderAlpha = if (faded) 0f else layout.opacity
+-        val overlayAlphaInt = (renderAlpha * 255).roundToInt()
++        val overlayAlphaInt = (layout.opacity * 255).roundToInt()
+ 
+         GlassButtonRenderer.scale = densityScale
+ 
+diff --git a/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/GlassButtonRenderer.kt b/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/GlassButtonRenderer.kt
+index 4c6609d..2d1dccc 100644
+--- a/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/GlassButtonRenderer.kt
++++ b/android/BachataS4/feature/session/src/main/kotlin/com/bachatas4/android/feature/session/controller/GlassButtonRenderer.kt
+@@ -124,7 +124,7 @@ object GlassButtonRenderer {
+         textPaint.color = labelColor
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+         textPaint.textSize = r * 0.75f
+-        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), overlayAlpha))
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+         canvas.drawText(label, cx, textY, textPaint)
+         textPaint.clearShadowLayer()
+@@ -192,7 +192,7 @@ object GlassButtonRenderer {
+         textPaint.color = colorWithAlpha(GLASS_LABEL, overlayAlpha)
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+         textPaint.textSize = rect.height() * 0.40f
+-        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), overlayAlpha))
+         val cx = rect.exactCenterX()
+         val cy = rect.exactCenterY()
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+@@ -253,7 +253,7 @@ object GlassButtonRenderer {
+         textPaint.color = colorWithAlpha(GLASS_LABEL, overlayAlpha)
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+         textPaint.textSize = arrowSize
+-        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), overlayAlpha))
+         val cx = rect.exactCenterX()
+         val cy = rect.exactCenterY()
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+@@ -337,7 +337,7 @@ object GlassButtonRenderer {
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+         textPaint.textSize = rect.height() * 0.38f
+         textPaint.letterSpacing = 0.06f
+-        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), overlayAlpha))
+         val cx = rect.exactCenterX()
+         val cy = rect.exactCenterY()
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+@@ -414,7 +414,7 @@ object GlassButtonRenderer {
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+         textPaint.textSize = r * 0.65f
+         textPaint.letterSpacing = 0.02f
+-        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), overlayAlpha))
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+         canvas.drawText("PS", cx, textY, textPaint)
+         textPaint.clearShadowLayer()
+@@ -486,7 +486,7 @@ object GlassButtonRenderer {
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+         textPaint.textSize = r * 0.50f
+         textPaint.letterSpacing = 0.04f
+-        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(4f * scale, 0f, 1f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), overlayAlpha))
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+         canvas.drawText(label, cx, textY, textPaint)
+         textPaint.clearShadowLayer()
+@@ -528,7 +528,7 @@ object GlassButtonRenderer {
+         textPaint.color = colorWithAlpha(GLASS_LABEL_DIM, touchpadAlpha)
+         textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+         textPaint.textSize = 10f * scale
+-        textPaint.setShadowLayer(2f * scale, 0f, 0.5f * scale, 0xFF_00_00_00.toInt())
++        textPaint.setShadowLayer(2f * scale, 0f, 0.5f * scale, colorWithAlpha(0xFF_00_00_00.toInt(), touchpadAlpha))
+         val cx = rect.exactCenterX()
+         val cy = rect.exactCenterY()
+         val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+-- 
+2.43.0
+

@@ -117,3 +117,12 @@ Oyun başlık ekranını 30 fps ile gösterdi. İki ayrı sorun kaldı; düzeltm
 - **Erken çökme (çıkış 133, `condvar.cpp`):** Süresi dolan bir beklemeye geç gelen uyandırma, aynı iş parçacığının sonraki beklemesine denk geliyor ve çekirdek kendini durduruyordu. Artık geç gelen uyandırma yok sayılır, bekleme kalan süresiyle sürer. Aynı kod 9 iş parçacığıyla zorlandığında eski hali 3 denemenin 3'ünde çöktü, yenisi 3'ünde de 8 saniyede yaklaşık 100 bin beklemeyi hatasız bitirdi.
 - **"Yeni oyun" donması:** Bu bir çökme değil. GPU boştaydı, oyunun ana ve çizim iş parçacıkları kendi kodlarında dönüp bir şey bekliyordu. En güçlü aday, GPU'nun yazdığı doğrusal resimlerin oyuna geri verilmemesi: shadPS4 #3741 aynı yerde donmayı, #4887 bu oyunun geri okumaya ihtiyacı olduğunu anlatıyor. Geri okuma Ratchet & Clank'te artık hep açık ve veri, "GPU bitti" işaretinden önce yazılıyor. **Nedenin bu olduğu günlükten kanıtlanmadı; cihazda denenmeli.** Geri okuma GPU'yu beklettiği için kare hızını düşürebilir.
 - **Yeni kayıt:** Donma sürerse `BACHATA_STALL sample` satırları, dönen iş parçacığının tam yerini, yazmaçlarını ve çevresindeki kodu yazar. Bilerek sonsuz döngüye giren bir PS4 programında döngüyü doğru gösterdi.
+
+### Dördüncü deneme: "Yeni oyun" geçildi, yükleme ekranında çökme
+
+Önceki donma görülmedi, oyun yükleme ekranına geldi ve orada durdu (çıkış 133, geçersiz adresten okuma).
+
+- **Neden:** Upstream'den alınan #5030 (`S_ADDC_U32`), eldeli toplama kullanmaya başladı; sabit hesaplama geçişi bu işlemi tanımıyordu. Kodunun yanındaki tabloyu program sayacından bulan gölgelendiricilerde adres yarım sabit kaldı ve kaynak arayıcı rastgele bellek okudu: kimi zaman boş kaynak bağladı, kimi zaman çöktü. İkinci denemedeki `0x479ce9a9` de aynı nedenden bulunamıyordu; `0006` yalnız belirtiyi gidermişti.
+- **Düzeltme:** `patches/core/0008-govde-ici-tablolar.patch`. Eldeli toplama artık hesaplanır. Başka bir nedenle yarım sabit kalan kaynak da çökme yerine boş bağlanır.
+- **Sınama:** Rapordaki 11 oyun gölgelendiricisinin 10'u eski kodla masaüstünde çöktü, yeni kodla 11'i de çevrildi, `spirv-val` hepsini geçerli buldu. Çökme anında çevrilen `0xa2ccea43` raporda kod olarak yok; aynı nedenle çöktüğü, okunan adresin biçiminden çıkarıldı.
+- **Dokunmatik tuşlar:** Kapatılınca yalnız saydam yapılıyorlardı; yazı gölgeleri siyah kalıyor, görünmeyen PS tuşu menüyü açabiliyordu. Artık ekrandan tamamen kalkarlar (`patches/android/0005-dokunmatik-tuslar.patch`).

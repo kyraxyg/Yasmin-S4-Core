@@ -15,6 +15,7 @@ git apply --index /yol/patches/core/0004-renk-ve-olay-bayragi.patch
 git apply --index /yol/patches/core/0005-is-parcaciklari.patch
 git apply --index /yol/patches/core/0006-kaynak-izleme.patch
 git apply --index /yol/patches/core/0007-bekleme-ve-geri-okuma.patch
+git apply --index /yol/patches/core/0008-govde-ici-tablolar.patch
 ```
 
 Uygulama kaynağında:
@@ -24,6 +25,7 @@ git apply --index /yol/patches/android/0001-dlc-ve-guncelleme-ayri-klasor.patch
 git apply --index /yol/patches/android/0002-yasmin-arayuzu.patch
 git apply --index /yol/patches/android/0003-calisma-paketi-ve-ayri-kimlik.patch
 git apply --index /yol/patches/android/0004-ekran-yonu.patch
+git apply --index /yol/patches/android/0005-dokunmatik-tuslar.patch
 git submodule update --init externals/libdeflate
 ```
 
