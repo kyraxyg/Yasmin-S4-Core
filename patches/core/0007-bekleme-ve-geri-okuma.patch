@@ -1,0 +1,829 @@
+From 2a0ab43a9b5ff332c58b843aa36f28c710dbbda6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 18:58:11 +0000
+Subject: [PATCH] Fix Ratchet & Clank menu crash, read linear images back
+ before fences
+
+- Condition variables: a wake that arrives after its wait timed out no longer
+  aborts the emulator in the next wait. The thread sleeps on for the rest of
+  its time. Waiters are woken in the order they came.
+- Linear image readback: data reaches guest memory before the fence that
+  announces it, not some time after. It is always on for Ratchet & Clank.
+- Deferred GPU operations are guarded against concurrent use.
+- Stall reports sample threads that run guest code: position, registers, the
+  code around it, the last HLE call and the number of page faults.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BxxEDRzgpTunqah2BwAKBb
+---
+ src/core/fex/fex_guest_engine.cpp             | 85 +++++++++++++++++++
+ src/core/fex/fex_guest_engine.h               | 15 ++++
+ src/core/guest_cpu/hle_activity.h             | 19 +++--
+ src/core/libraries/kernel/threads/condvar.cpp | 23 ++++-
+ src/core/libraries/kernel/threads/pthread.h   |  5 +-
+ src/core/libraries/kernel/threads/sleepq.cpp  |  3 +-
+ src/core/libraries/kernel/threads/sleepq.h    |  4 +-
+ src/core/libraries/videoout/driver.cpp        | 61 +++++++++++--
+ src/core/signals.cpp                          |  1 +
+ src/core/signals.h                            | 18 ++++
+ src/emulator.cpp                              |  9 ++
+ src/video_core/amdgpu/liverpool.cpp           |  9 ++
+ src/video_core/buffer_cache/buffer.cpp        |  6 ++
+ src/video_core/buffer_cache/buffer.h          |  3 +
+ .../renderer_vulkan/vk_rasterizer.cpp         |  4 +
+ .../renderer_vulkan/vk_rasterizer.h           |  3 +
+ .../renderer_vulkan/vk_scheduler.cpp          | 15 +++-
+ src/video_core/renderer_vulkan/vk_scheduler.h |  2 +
+ .../texture_cache/texture_cache.cpp           | 76 +++++++++++++----
+ src/video_core/texture_cache/texture_cache.h  |  6 +-
+ 20 files changed, 324 insertions(+), 43 deletions(-)
+
+diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
+index 2271f97..12945d1 100644
+--- a/src/core/fex/fex_guest_engine.cpp
++++ b/src/core/fex/fex_guest_engine.cpp
+@@ -17,7 +17,10 @@
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
++#include <pthread.h>
++#include <signal.h>
+ #include <sys/mman.h>
++#include <sys/uio.h>
+ #include <unistd.h>
+ #include <ucontext.h>
+ 
+@@ -945,6 +948,88 @@ void FlushPendingGuestOrbisSignal() noexcept {
+   }
+ }
+ 
++namespace {
++
++std::mutex SampleMutex;
++GuestThreadSample Sample;
++std::atomic<bool> SampleReady;
++std::atomic<bool> SampleWanted;
++
++void SampleSignalHandler(int, siginfo_t*, void* rawContext) {
++  // Taking the request makes sure that a signal that arrives late does not touch a newer sample.
++  if (!SampleWanted.exchange(false, std::memory_order_acquire)) {
++    return;
++  }
++  const int savedErrno = errno;
++#if defined(__aarch64__)
++  const auto* context = reinterpret_cast<const ucontext_t*>(rawContext);
++  Sample.HostPc = context->uc_mcontext.pc;
++  std::copy_n(context->uc_mcontext.regs, Sample.HostRegisters.size(), Sample.HostRegisters.begin());
++  const auto& active = ActiveFexExecution;
++  if (active.Context != nullptr && active.Thread != nullptr && active.Thread->CurrentFrame != nullptr) {
++    Sample.InGuestCode = active.Context->IsAddressInCodeBuffer(active.Thread, Sample.HostPc);
++    Sample.GuestRip = Sample.InGuestCode ? active.Context->RestoreRIPFromHostPC(active.Thread, Sample.HostPc) :
++                                           active.Thread->CurrentFrame->State.rip;
++  }
++  if (!Sample.InGuestCode) {
++    // Walk the frame records. The kernel does the reads, so a broken chain ends the walk quietly.
++    Sample.HostCallers[0] = Sample.HostRegisters[30];
++    std::uint64_t frame = Sample.HostRegisters[29];
++    for (std::size_t i = 1; i < Sample.HostCallers.size() && frame != 0; ++i) {
++      std::uint64_t record[2] {};
++      iovec local {record, sizeof(record)};
++      iovec remote {reinterpret_cast<void*>(frame), sizeof(record)};
++      if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(record))) {
++        break;
++      }
++      Sample.HostCallers[i] = record[1];
++      frame = record[0] > frame ? record[0] : 0;
++    }
++  }
++#else
++  static_cast<void>(rawContext);
++#endif
++  Sample.Valid = true;
++  errno = savedErrno;
++  SampleReady.store(true, std::memory_order_release);
++}
++
++} // namespace
++
++GuestThreadSample SampleGuestThread(pthread_t thread) noexcept {
++  std::scoped_lock lock {SampleMutex};
++  static const int signal = [] {
++    // Far from the real-time signals that the C library, FEX and guest programs use.
++    const int number = SIGRTMAX - 3;
++    struct sigaction action {};
++    action.sa_sigaction = SampleSignalHandler;
++    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
++    sigfillset(&action.sa_mask);
++    return sigaction(number, &action, nullptr) == 0 ? number : 0;
++  }();
++  Sample = {};
++  if (signal == 0) {
++    return Sample;
++  }
++  SampleReady.store(false, std::memory_order_relaxed);
++  SampleWanted.store(true, std::memory_order_release);
++  if (pthread_kill(thread, signal) == 0) {
++    for (int i = 0; i < 200 && !SampleReady.load(std::memory_order_acquire); ++i) {
++      usleep(1000);
++    }
++  }
++  if (!SampleReady.load(std::memory_order_acquire)) {
++    if (SampleWanted.exchange(false, std::memory_order_acq_rel)) {
++      return {};
++    }
++    // The handler has started, it finishes within moments.
++    while (!SampleReady.load(std::memory_order_acquire)) {
++      usleep(1000);
++    }
++  }
++  return Sample;
++}
++
+ bool DeliverGuestOrbisSignal(int orbis_sig, siginfo_t* info, void* rawContext,
+                              std::uintptr_t guest_handler) noexcept {
+   static_cast<void>(info);
+diff --git a/src/core/fex/fex_guest_engine.h b/src/core/fex/fex_guest_engine.h
+index 62f5bdc..56a90ac 100644
+--- a/src/core/fex/fex_guest_engine.h
++++ b/src/core/fex/fex_guest_engine.h
+@@ -4,6 +4,7 @@
+ #include "../guest_cpu/guest_cpu.h"
+ #include "../guest_cpu/hle_call_adapter.h"
+ 
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+@@ -12,6 +13,7 @@
+ #include <variant>
+ 
+ #ifndef _WIN32
++#include <pthread.h>
+ #include <signal.h>
+ #endif
+ 
+@@ -80,6 +82,19 @@ bool BachataQueryGuestRipSyscall(uint64_t* out_rip, uint64_t* out_syscall) noexc
+ // signals (e.g. Unity GC, signal 30) reach threads parked in a host futex that
+ // would otherwise swallow the interrupting EINTR inside libstdc++.
+ void FlushPendingGuestOrbisSignal() noexcept;
++
++// Where a running thread is right now, for reports of a game that hangs without calling the HLE.
++struct GuestThreadSample {
++  bool Valid {};
++  bool InGuestCode {};                         // false: in the emulator, e.g. in the page fault handler
++  std::uint64_t GuestRip {};
++  std::uint64_t HostPc {};
++  std::array<std::uint64_t, 31> HostRegisters {}; // x86 registers live in some of these
++  std::array<std::uint64_t, 12> HostCallers {};   // return addresses, innermost first
++};
++
++// Interrupts the thread with a signal and copies its state. Not for use on the calling thread.
++GuestThreadSample SampleGuestThread(pthread_t thread) noexcept;
+ #endif
+ 
+ class GuestEngine final {
+diff --git a/src/core/guest_cpu/hle_activity.h b/src/core/guest_cpu/hle_activity.h
+index 3d7bb73..6ad2e34 100644
+--- a/src/core/guest_cpu/hle_activity.h
++++ b/src/core/guest_cpu/hle_activity.h
+@@ -15,8 +15,10 @@ namespace Core::GuestCpu {
+ struct HleThreadSnapshot {
+     std::string thread; ///< Linux cuts thread names at 15 characters
+     std::string call;   ///< HLE function the thread is inside of, empty while it runs guest code
++    std::string last_call; ///< HLE function it called last
+     u64 first_argument{};
+     u64 calls{};
++    pthread_t handle{};
+ };
+ 
+ namespace detail {
+@@ -24,6 +26,8 @@ namespace detail {
+ /// What one guest thread is doing, kept cheap enough to update on every HLE call.
+ struct HleThreadActivity {
+     std::atomic<const HleCallAdapter*> current{};
++    std::atomic<const HleCallAdapter*> last{};
++    pthread_t handle{pthread_self()};
+     std::atomic<u64> first_argument{};
+     std::atomic<u64> calls{};
+     std::string name;
+@@ -65,6 +69,7 @@ public:
+           previous_argument{activity.first_argument.load(std::memory_order_relaxed)} {
+         activity.first_argument.store(first_argument, std::memory_order_relaxed);
+         activity.current.store(&adapter, std::memory_order_relaxed);
++        activity.last.store(&adapter, std::memory_order_relaxed);
+         // Only this thread writes, so no atomic read-modify-write is needed.
+         activity.calls.store(activity.calls.load(std::memory_order_relaxed) + 1,
+                              std::memory_order_relaxed);
+@@ -84,21 +89,23 @@ private:
+     u64 previous_argument;
+ };
+ 
+-/// Every live thread that made at least one HLE call.
+-[[nodiscard]] inline std::vector<HleThreadSnapshot> SnapshotHleActivity() {
++/// Every live thread that made at least one HLE call. `inspect` gets each entry while its thread is
++/// kept from exiting.
++template <typename Inspect>
++void ForEachHleThread(Inspect&& inspect) {
+     std::scoped_lock lock{detail::activity_mutex};
+-    std::vector<HleThreadSnapshot> result;
+-    result.reserve(detail::activities.size());
+     for (const auto* activity : detail::activities) {
+         const auto* call = activity->current.load(std::memory_order_relaxed);
+-        result.push_back({
++        const auto* last = activity->last.load(std::memory_order_relaxed);
++        inspect(HleThreadSnapshot{
+             .thread = activity->name,
+             .call = call != nullptr ? std::string{call->Name()} : std::string{},
++            .last_call = last != nullptr ? std::string{last->Name()} : std::string{},
+             .first_argument = activity->first_argument.load(std::memory_order_relaxed),
+             .calls = activity->calls.load(std::memory_order_relaxed),
++            .handle = activity->handle,
+         });
+     }
+-    return result;
+ }
+ 
+ } // namespace Core::GuestCpu
+diff --git a/src/core/libraries/kernel/threads/condvar.cpp b/src/core/libraries/kernel/threads/condvar.cpp
+index d365331..62b4b91 100644
+--- a/src/core/libraries/kernel/threads/condvar.cpp
++++ b/src/core/libraries/kernel/threads/condvar.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include "common/assert.h"
+ #include "core/libraries/kernel/kernel.h"
+@@ -117,13 +119,21 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime,
+     curthread->mutex_obj = mp;
+     SleepqAdd(this, curthread);
+ 
++    // Waking a thread takes two steps: it is taken off the queue, and later its semaphore is released.
++    // When its wait times out in between, that release arrives during its next wait. The thread is then
++    // still on the queue and has to go back to sleep, for no longer than it was asked to.
++    using Clock = std::chrono::steady_clock;
++    const bool is_relative = abstime == THR_RELTIME;
++    const auto start = Clock::now();
++    u64 remaining = usec;
++
+     int error = 0;
+     for (;;) {
+         curthread->ClearWake();
+         SleepqUnlock(this);
+ 
+         //_thr_cancel_enter2(curthread, 0);
+-        error = curthread->Sleep(abstime, usec) ? 0 : POSIX_ETIMEDOUT;
++        error = curthread->Sleep(abstime, remaining) ? 0 : POSIX_ETIMEDOUT;
+         //_thr_cancel_leave(curthread, 0);
+ 
+         SleepqLock(this);
+@@ -142,7 +152,11 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime,
+             has_user_waiters = SleepqRemove(sq, curthread);
+             break;
+         }
+-        UNREACHABLE();
++        if (is_relative) {
++            const u64 elapsed =
++                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
++            remaining = usec - std::min(usec, elapsed);
++        }
+     }
+     SleepqUnlock(this);
+     curthread->mutex_obj = nullptr;
+@@ -196,6 +210,11 @@ int PthreadCond::Signal(Pthread* thread) {
+         return 0;
+     }
+ 
++    if (thread != nullptr && std::ranges::find(sq->sq_blocked, thread) == sq->sq_blocked.end()) {
++        // Not waiting on this condition variable, so there is nobody to wake.
++        SleepqUnlock(this);
++        return 0;
++    }
+     Pthread* td = thread ? thread : sq->sq_blocked.front();
+ 
+     PthreadMutex* mp = td->mutex_obj;
+diff --git a/src/core/libraries/kernel/threads/pthread.h b/src/core/libraries/kernel/threads/pthread.h
+index b8e7f3b..a1b479d 100644
+--- a/src/core/libraries/kernel/threads/pthread.h
++++ b/src/core/libraries/kernel/threads/pthread.h
+@@ -341,8 +341,9 @@ struct Pthread {
+     }
+ 
+     void ClearWake() {
+-        // Try to acquire wake semaphore to reset it.
+-        void(wake_sema.try_acquire());
++        // Take every wake that is left over from an earlier wait, there can be more than one.
++        while (wake_sema.try_acquire()) {
++        }
+     }
+ 
+     bool Sleep(const OrbisKernelTimespec* abstime, u64 usec) {
+diff --git a/src/core/libraries/kernel/threads/sleepq.cpp b/src/core/libraries/kernel/threads/sleepq.cpp
+index cebbf3f..5191806 100644
+--- a/src/core/libraries/kernel/threads/sleepq.cpp
++++ b/src/core/libraries/kernel/threads/sleepq.cpp
+@@ -55,7 +55,8 @@ void SleepqAdd(void* wchan, Pthread* td) {
+     }
+     td->sleepqueue = nullptr;
+     td->wchan = wchan;
+-    sq->sq_blocked.push_front(td);
++    // A signal takes the front, so the thread that has waited longest is woken first, as libkernel does.
++    sq->sq_blocked.push_back(td);
+ }
+ 
+ bool SleepqRemove(SleepQueue* sq, Pthread* td) {
+diff --git a/src/core/libraries/kernel/threads/sleepq.h b/src/core/libraries/kernel/threads/sleepq.h
+index a85aeca..f6f6086 100644
+--- a/src/core/libraries/kernel/threads/sleepq.h
++++ b/src/core/libraries/kernel/threads/sleepq.h
+@@ -1,7 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-#include <forward_list>
++#include <list>
+ #include <boost/intrusive/list.hpp>
+ #include <boost/intrusive/list_hook.hpp>
+ 
+@@ -16,7 +16,7 @@ using ListBaseHook =
+ using SleepqList = boost::intrusive::list<SleepQueue, boost::intrusive::constant_time_size<false>>;
+ 
+ struct SleepQueue : public ListBaseHook {
+-    std::forward_list<Pthread*> sq_blocked;
++    std::list<Pthread*> sq_blocked;
+     SleepqList sq_freeq;
+     void* sq_wchan;
+     int sq_type;
+diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
+index 2c231b1..3f56684 100644
+--- a/src/core/libraries/videoout/driver.cpp
++++ b/src/core/libraries/videoout/driver.cpp
+@@ -1,8 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstring>
+ #include <optional>
+ 
+ #include "common/assert.h"
+@@ -18,7 +20,10 @@
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ #ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++#include "core/fex/fex_guest_engine.h"
+ #include "core/guest_cpu/hle_activity.h"
++#include "core/memory.h"
++#include "core/signals.h"
+ #endif
+ 
+ extern std::unique_ptr<Vulkan::Presenter> presenter;
+@@ -49,20 +54,60 @@ public:
+             return;
+         }
+         ++reports;
+-        const auto threads = Core::GuestCpu::SnapshotHleActivity();
+-        LOG_WARNING(Lib_VideoOut, "BACHATA_STALL no frame for {} s, gpu_idle={}, {} guest threads",
++        const auto& faults = Core::Signals::Instance()->Faults();
++        LOG_WARNING(Lib_VideoOut,
++                    "BACHATA_STALL no frame for {} s, gpu_idle={}, page faults={} last={:#x} write={}",
+                     std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_frame)
+                         .count(),
+-                    liverpool->IsGpuIdle(), threads.size());
+-        for (const auto& thread : threads) {
+-            LOG_WARNING(Lib_VideoOut, "BACHATA_STALL thread='{}' in={} arg0={:#x} calls={}",
+-                        thread.thread, thread.call.empty() ? "guest code" : thread.call,
+-                        thread.first_argument, thread.calls);
+-        }
++                    liverpool->IsGpuIdle(), faults.count.load(), faults.address.load(),
++                    faults.write.load());
++        Core::GuestCpu::ForEachHleThread([](const Core::GuestCpu::HleThreadSnapshot& thread) {
++            if (!thread.call.empty()) {
++                LOG_WARNING(Lib_VideoOut, "BACHATA_STALL thread='{}' in={} arg0={:#x} calls={}",
++                            thread.thread, thread.call, thread.first_argument, thread.calls);
++                return;
++            }
++            LOG_WARNING(Lib_VideoOut, "BACHATA_STALL thread='{}' in=guest code last={} calls={}",
++                        thread.thread, thread.last_call, thread.calls);
++            // Three samples tell a loop from a thread that is stuck in one place.
++            for (int i = 0; i < 3; ++i) {
++                ReportSample(thread.thread, Core::Fex::SampleGuestThread(thread.handle));
++            }
++        });
+ #endif
+     }
+ 
+ private:
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++    static void ReportSample(const std::string& thread, const Core::Fex::GuestThreadSample& sample) {
++        if (!sample.Valid) {
++            LOG_WARNING(Lib_VideoOut, "BACHATA_STALL sample '{}' no answer", thread);
++            return;
++        }
++        LOG_WARNING(Lib_VideoOut, "BACHATA_STALL sample '{}' guest={} rip={:#x} pc={:#x} regs={:x}",
++                    thread, sample.InGuestCode, sample.GuestRip, sample.HostPc,
++                    fmt::join(sample.HostRegisters, " "));
++        if (!sample.InGuestCode) {
++            LOG_WARNING(Lib_VideoOut, "BACHATA_STALL sample '{}' anchor={} callers={:x}", thread,
++                        reinterpret_cast<const void*>(&StallAnchor),
++                        fmt::join(sample.HostCallers, " "));
++        }
++        // The loop itself, so that the report shows what it waits for.
++        constexpr u64 Before = 64;
++        std::array<u8, 192> code{};
++        if (sample.GuestRip > Before &&
++            Core::Memory::Instance()->IsValidMapping(sample.GuestRip - Before, code.size())) {
++            std::memcpy(code.data(), reinterpret_cast<const void*>(sample.GuestRip - Before),
++                        code.size());
++            LOG_WARNING(Lib_VideoOut, "BACHATA_STALL code from {:#x}: {:02x}",
++                        sample.GuestRip - Before, fmt::join(code, ""));
++        }
++    }
++
++    /// Its address in the log turns the callers into offsets in the executable.
++    static void StallAnchor() {}
++#endif
++
+     using Clock = std::chrono::steady_clock;
+     Clock::time_point last_frame{Clock::now()};
+     int reports{};
+diff --git a/src/core/signals.cpp b/src/core/signals.cpp
+index 7d14259..ab4b0bd 100644
+--- a/src/core/signals.cpp
++++ b/src/core/signals.cpp
+@@ -115,6 +115,7 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+         }
+ #endif
+         const bool is_write = Common::IsWriteError(raw_context);
++        Signals::Instance()->CountFault(info->si_addr, is_write);
+         if (!signals->DispatchAccessViolation(raw_context, info->si_addr)) {
+             // If the guest has installed a custom signal handler, and the access violation didn't
+             // come from HLE memory tracking, pass the signal on
+diff --git a/src/core/signals.h b/src/core/signals.h
+index 0113836..1e6c408 100644
+--- a/src/core/signals.h
++++ b/src/core/signals.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <set>
+ #include <signal.h>
+ #include "common/singleton.h"
+@@ -44,7 +45,24 @@ public:
+     /// Dispatches an illegal instruction signal, returning whether it was successfully handled.
+     bool DispatchIllegalInstruction(void* context) const;
+ 
++    /// Handled access violations. A hang in which the count races up is a page that stays protected.
++    struct FaultStats {
++        std::atomic<u64> count{};
++        std::atomic<u64> address{};
++        std::atomic<bool> write{};
++    };
++    const FaultStats& Faults() const {
++        return faults;
++    }
++    void CountFault(const void* address, bool is_write) {
++        faults.count.fetch_add(1, std::memory_order_relaxed);
++        faults.address.store(reinterpret_cast<u64>(address), std::memory_order_relaxed);
++        faults.write.store(is_write, std::memory_order_relaxed);
++    }
++
+ private:
++    FaultStats faults;
++
+     template <typename T>
+     struct HandlerEntry {
+         T handler;
+diff --git a/src/emulator.cpp b/src/emulator.cpp
+index fd21131..94749bf 100644
+--- a/src/emulator.cpp
++++ b/src/emulator.cpp
+@@ -309,6 +309,12 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     }
+ 
+     EmulatorSettings.Load(id);
++    // Ratchet & Clank waits for data its shaders write to linear images. Without reading them back it
++    // never gets past "New game", whatever the user's settings say.
++    const bool needs_linear_readback = title.starts_with("Ratchet & Clank");
++    if (needs_linear_readback) {
++        EmulatorSettings.SetReadbackLinearImagesEnabled(true, true);
++    }
+     // Switch to configured log
+     Common::Log::Switch((!id.empty() && EmulatorSettings.IsLogSeparate()) ? id + ".log"
+                                                                           : "shad_log.txt");
+@@ -361,6 +367,9 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     LOG_INFO(Config, "GPU readbacksMode: {}", EmulatorSettings.GetReadbacksMode());
+     LOG_INFO(Config, "GPU readbackLinearImages: {}",
+              EmulatorSettings.IsReadbackLinearImagesEnabled());
++    if (needs_linear_readback) {
++        LOG_INFO(Config, "BACHATA_GAME_FIX readbackLinearImages turned on for this game");
++    }
+     LOG_INFO(Config, "GPU directMemoryAccess: {}", EmulatorSettings.IsDirectMemoryAccessEnabled());
+     LOG_INFO(Config, "GPU shouldDumpShaders: {}", EmulatorSettings.IsDumpShaders());
+     LOG_INFO(Config, "GPU vblankFrequency: {}", EmulatorSettings.GetVblankFrequency());
+diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
+index 1796f57..01d1d7c 100644
+--- a/src/video_core/amdgpu/liverpool.cpp
++++ b/src/video_core/amdgpu/liverpool.cpp
+@@ -812,6 +812,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+             }
+             case PM4ItOpcode::EventWriteEos: {
+                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
++                if (rasterizer) {
++                    rasterizer->ProcessDownloadImages();
++                }
+                 event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
+                     auto* memory = Core::Memory::Instance();
+                     if (!memory->TryWriteBacking(address, &data, num_bytes)) {
+@@ -830,6 +833,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+             }
+             case PM4ItOpcode::EventWriteEop: {
+                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
++                if (rasterizer) {
++                    rasterizer->ProcessDownloadImages();
++                }
+                 event_eop->SignalFence(
+                     [](void* address, u64 data, u32 num_bytes) {
+                         auto* memory = Core::Memory::Instance();
+@@ -1451,6 +1457,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+         }
+         case PM4ItOpcode::ReleaseMem: {
+             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
++            if (rasterizer) {
++                rasterizer->ProcessDownloadImages();
++            }
+             release_mem->SignalFence(
+                 [pipe_id = queue.pipe_id] {
+                     Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
+diff --git a/src/video_core/buffer_cache/buffer.cpp b/src/video_core/buffer_cache/buffer.cpp
+index 5ff80fa..e90c155 100644
+--- a/src/video_core/buffer_cache/buffer.cpp
++++ b/src/video_core/buffer_cache/buffer.cpp
+@@ -208,6 +208,12 @@ std::pair<u8*, u64> StreamBuffer::Map(u64 size, u64 alignment, bool allow_wait)
+     return {mapped_data.data() + offset, offset};
+ }
+ 
++void StreamBuffer::InvalidateRange(u64 range_offset, u64 size) const {
++    if (!is_coherent) {
++        vmaInvalidateAllocation(instance->GetAllocator(), buffer.allocation, range_offset, size);
++    }
++}
++
+ void StreamBuffer::Commit() {
+     if (!is_coherent) {
+         if (usage == MemoryUsage::Download) {
+diff --git a/src/video_core/buffer_cache/buffer.h b/src/video_core/buffer_cache/buffer.h
+index 0b71a15..80fbb72 100644
+--- a/src/video_core/buffer_cache/buffer.h
++++ b/src/video_core/buffer_cache/buffer.h
+@@ -180,6 +180,9 @@ public:
+     /// Ensures that reserved bytes of memory are available to the GPU.
+     void Commit();
+ 
++    /// Makes data the GPU wrote to the range visible to the CPU. Call it after waiting for the GPU.
++    void InvalidateRange(u64 range_offset, u64 size) const;
++
+     /// Maps and commits a memory region with user provided data
+     u64 Copy(auto src, size_t size, size_t alignment = 0) {
+         const auto [data, offset] = Map(size, alignment);
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 3496b74..0d6c2c8 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -379,6 +379,10 @@ void Rasterizer::Finish() {
+     scheduler.Finish();
+ }
+ 
++void Rasterizer::ProcessDownloadImages() {
++    texture_cache.ProcessDownloadImages();
++}
++
+ void Rasterizer::OnSubmit() {
+     if (fault_process_pending) {
+         fault_process_pending = false;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index f295312..46ae653 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -74,6 +74,9 @@ public:
+     void Finish();
+     void OnSubmit();
+ 
++    /// Writes images the CPU may read back to guest memory. Call it before signalling a fence.
++    void ProcessDownloadImages();
++
+     PipelineCache& GetPipelineCache() {
+         return pipeline_cache;
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index 290a78a..8c7fe84 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -125,9 +125,18 @@ void Scheduler::PopPendingOperations() {
+     // SubmitExecution's in-flight limit periodically advances the cached GPU tick. Querying the
+     // timeline semaphore here makes Turnip enter a blocking ioctl on every submission, defeating
+     // that batching. Only reclaim objects already proven idle; Finish() drains after its wait.
+-    while (!pending_ops.empty() && master_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+-        pending_ops.front().callback();
+-        pending_ops.pop();
++    for (;;) {
++        PendingOp op;
++        {
++            // Guest threads that unmap memory add operations at the same time.
++            std::scoped_lock lk{pending_ops_mutex};
++            if (pending_ops.empty() || !master_semaphore.IsFree(pending_ops.front().gpu_tick)) {
++                return;
++            }
++            op = std::move(pending_ops.front());
++            pending_ops.pop();
++        }
++        op.callback();
+     }
+ }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index f381ca4..bded1fc 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -410,6 +410,7 @@ public:
+     /// Defers an operation until the gpu has reached the current cpu tick.
+     /// Will be run when submitting or calling PopPendingOperations.
+     void DeferOperation(Common::UniqueFunction<void>&& func) {
++        std::scoped_lock lk{pending_ops_mutex};
+         pending_ops.emplace(std::move(func), CurrentTick());
+     }
+ 
+@@ -444,6 +445,7 @@ private:
+         u64 gpu_tick;
+     };
+     std::queue<PendingOp> pending_ops;
++    std::mutex pending_ops_mutex;
+     std::queue<PendingOp> priority_pending_ops;
+     std::mutex priority_pending_ops_mutex;
+     std::condition_variable_any priority_pending_ops_cv;
+diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
+index e801b9b..d46024b 100644
+--- a/src/video_core/texture_cache/texture_cache.cpp
++++ b/src/video_core/texture_cache/texture_cache.cpp
+@@ -163,22 +163,53 @@ ImageId TextureCache::GetNullImage(const vk::Format format) {
+ }
+ 
+ void TextureCache::ProcessDownloadImages() {
+-    for (const ImageId image_id : download_images) {
+-        DownloadImageMemory(image_id);
++    if (!readback_linear_images) {
++        return;
++    }
++    // Waiting for the GPU runs deferred deletions, so take images one by one. DeleteImage removes
++    // the ones that are gone from the set.
++    for (;;) {
++        ImageId image_id{};
++        {
++            std::scoped_lock lk{download_images_mutex};
++            if (download_images.empty()) {
++                return;
++            }
++            image_id = *download_images.begin();
++            download_images.erase(download_images.begin());
++        }
++        DownloadImageMemory(image_id, true);
+     }
+-    download_images.clear();
+ }
+ 
+-void TextureCache::DownloadImageMemory(ImageId image_id) {
++void TextureCache::QueueDownload(ImageId image_id, const Image& image) {
++    if (!readback_linear_images || image.info.props.is_tiled || image.info.guest_address == 0 ||
++        image.info.num_samples > 1) {
++        return;
++    }
++    std::scoped_lock lk{download_images_mutex};
++    download_images.emplace(image_id);
++}
++
++void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
+     Image& image = slot_images[image_id];
+     if (False(image.flags & ImageFlagBits::GpuModified)) {
+         return;
+     }
+     auto& download_buffer = buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
+-    const u32 download_size = image.info.pitch * image.info.size.height *
++    const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
+                               image.info.resources.layers * (image.info.num_bits / 8);
+-    ASSERT(download_size <= image.info.guest_size);
++    if (download_size > image.info.guest_size) {
++        LOG_ERROR(Render_Vulkan, "Image {:#x} needs {} bytes but has {}, not reading it back",
++                  image.info.guest_address, download_size, image.info.guest_size);
++        return;
++    }
+     const auto [download, offset] = download_buffer.Map(download_size);
++    if (download == nullptr) {
++        LOG_ERROR(Render_Vulkan, "Image {:#x} with {} bytes is too large to read back",
++                  image.info.guest_address, download_size);
++        return;
++    }
+     download_buffer.Commit();
+     const vk::BufferImageCopy image_download = {
+         .bufferOffset = offset,
+@@ -193,7 +224,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id) {
+                 .layerCount = image.info.resources.layers,
+             },
+         .imageOffset = {0, 0, 0},
+-        .imageExtent = {image.info.size.width, image.info.size.height, 1},
++        .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
+     };
+     scheduler.EndRendering();
+     const auto cmdbuf = scheduler.CommandBuffer();
+@@ -201,11 +232,19 @@ void TextureCache::DownloadImageMemory(ImageId image_id) {
+     cmdbuf.copyImageToBuffer(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                              download_buffer.Handle(), image_download);
+ 
+-    scheduler.DeferPriorityOperation(
+-        [this, device_addr = image.info.guest_address, download, download_size] {
+-            Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr), download,
+-                                                      download_size);
+-        });
++    const auto write_data = [&download_buffer, device_addr = image.info.guest_address, download,
++                             offset, download_size] {
++        download_buffer.InvalidateRange(offset, download_size);
++        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr), download,
++                                                  download_size);
++    };
++    if (sync) {
++        // The guest reads the image as soon as it sees the fence that follows.
++        scheduler.Finish();
++        write_data();
++    } else {
++        scheduler.DeferPriorityOperation(write_data);
++    }
+ }
+ 
+ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
+@@ -809,9 +848,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
+     LogViewDimensionMismatch(desc, image);
+     if (desc.type == BindingType::Storage) {
+         image.flags |= ImageFlagBits::GpuModified;
+-        if (readback_linear_images && !image.info.props.is_tiled && image.info.guest_address != 0) {
+-            download_images.emplace(image_id);
+-        }
++        QueueDownload(image_id, image);
+     }
+     UpdateImage(image_id);
+     return image.FindView(desc.view_info);
+@@ -820,9 +857,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
+ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
+     Image& image = slot_images[image_id];
+     image.flags |= ImageFlagBits::GpuModified;
+-    if (readback_linear_images && !image.info.props.is_tiled) {
+-        download_images.emplace(image_id);
+-    }
++    QueueDownload(image_id, image);
+     image.usage.render_target = 1u;
+     UpdateImage(image_id);
+ 
+@@ -1288,6 +1323,11 @@ void TextureCache::DeleteImage(ImageId image_id) {
+         surface_metas.erase(meta_info.htile_addr);
+     }
+ 
++    {
++        std::scoped_lock lk{download_images_mutex};
++        download_images.erase(image_id);
++    }
++
+     // Reclaim image and any image views it references.
+     scheduler.DeferOperation([this, image_id] {
+         Image& image = slot_images[image_id];
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 09bc65f..3383295 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -276,7 +276,10 @@ private:
+     ImageId GetNullImage(vk::Format format);
+ 
+     /// Copies image memory back to CPU.
+-    void DownloadImageMemory(ImageId image_id);
++    void DownloadImageMemory(ImageId image_id, bool sync = false);
++
++    /// Queues an image the GPU writes to for download at the next fence.
++    void QueueDownload(ImageId image_id, const Image& image);
+ 
+     /// Thread function for copying downloaded images out to CPU memory.
+     void DownloadedImagesThread(const std::stop_token& token);
+@@ -330,6 +333,7 @@ private:
+     tsl::robin_map<u64, Sampler> samplers;
+     tsl::robin_map<vk::Format, ImageId> null_images;
+     std::unordered_set<ImageId> download_images;
++    std::mutex download_images_mutex;
+     u64 total_used_memory = 0;
+     u64 trigger_gc_memory = 0;
+     u64 pressure_gc_memory = 0;
+-- 
+2.43.0
+

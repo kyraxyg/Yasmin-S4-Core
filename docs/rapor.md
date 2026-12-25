@@ -108,4 +108,12 @@ Eksikler: kumanda titreşimi ve hareket algılayıcısı ayarları saklanır, em
 
 - **Neden:** `0x479ce9a9` hesaplama gölgelendiricisi çevrilirken bir resim kaynağının adresi izlenemedi ve çekirdek kendini durdurdu (çıkış 133). Özgün çekirdekte iki kalıp bu hataya yol açıyor: vektör şeridine yalnız bazı dallarda saklanan adres ve `V_READFIRSTLANE_B32` ile taşınan adres. Oyunun hangisini kullandığı günlükten anlaşılmıyor.
 - **Düzeltme:** `patches/core/0006-kaynak-izleme.patch` iki kalıbı da izler (shadPS4 #4906, #5074 ve #5059'daki yaklaşım). İzi yine bulunamayan kaynak boş bağlanır, oyun sürer ve gölgelendiricinin kodu günlüğe `BACHATA_SHARP` satırlarıyla yazılır.
-- **Sınama:** Rastgele üretilmiş 6000 geçerli gölgelendiricide çökme 27'den 0'a indi, hepsi doğru resmi bağladı. Eskiden çalışanların 5973'ünden 14'ünün çıktısı değişti. `spirv-val` denenen 1226 çıktının hepsini geçerli buldu. Oyunun kendisi bu sürümle henüz denenmedi.
+- **Sınama:** Rastgele üretilmiş 6000 geçerli gölgelendiricide çökme 27'den 0'a indi, hepsi doğru resmi bağladı. Eskiden çalışanların 5973'ünden 14'ünün çıktısı değişti. `spirv-val` denenen 1226 çıktının hepsini geçerli buldu. Üçüncü denemede oyun bu noktayı geçti.
+
+### Üçüncü deneme: başlık ekranı açıldı, "Yeni oyun"dan sonra dondu
+
+Oyun başlık ekranını 30 fps ile gösterdi. İki ayrı sorun kaldı; düzeltmeleri `patches/core/0007-bekleme-ve-geri-okuma.patch` içinde.
+
+- **Erken çökme (çıkış 133, `condvar.cpp`):** Süresi dolan bir beklemeye geç gelen uyandırma, aynı iş parçacığının sonraki beklemesine denk geliyor ve çekirdek kendini durduruyordu. Artık geç gelen uyandırma yok sayılır, bekleme kalan süresiyle sürer. Aynı kod 9 iş parçacığıyla zorlandığında eski hali 3 denemenin 3'ünde çöktü, yenisi 3'ünde de 8 saniyede yaklaşık 100 bin beklemeyi hatasız bitirdi.
+- **"Yeni oyun" donması:** Bu bir çökme değil. GPU boştaydı, oyunun ana ve çizim iş parçacıkları kendi kodlarında dönüp bir şey bekliyordu. En güçlü aday, GPU'nun yazdığı doğrusal resimlerin oyuna geri verilmemesi: shadPS4 #3741 aynı yerde donmayı, #4887 bu oyunun geri okumaya ihtiyacı olduğunu anlatıyor. Geri okuma Ratchet & Clank'te artık hep açık ve veri, "GPU bitti" işaretinden önce yazılıyor. **Nedenin bu olduğu günlükten kanıtlanmadı; cihazda denenmeli.** Geri okuma GPU'yu beklettiği için kare hızını düşürebilir.
+- **Yeni kayıt:** Donma sürerse `BACHATA_STALL sample` satırları, dönen iş parçacığının tam yerini, yazmaçlarını ve çevresindeki kodu yazar. Bilerek sonsuz döngüye giren bir PS4 programında döngüyü doğru gösterdi.
