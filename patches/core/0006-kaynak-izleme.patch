@@ -1,0 +1,238 @@
+From 3525e9c9173b96e9551c8fceba81b33fc27fba43 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 17:32:37 +0000
+Subject: [PATCH] Track sharps through undefined lane paths and
+ V_READFIRSTLANE, survive unknown patterns
+
+A sharp spilled to a VGPR lane was lost when some path never wrote the lane, and a sharp passed
+through V_READFIRSTLANE_B32 was never found. Both aborted the emulator. The undefined value and
+immediate handling follows shadPS4 #4906 and #5074, the V_READFIRSTLANE_B32 case follows #5059.
+A sharp that still cannot be found is now bound as null and the guest code goes to the log.
+---
+ .../ir/passes/readlane_elimination_pass.cpp   | 15 +++-
+ .../ir/passes/resource_tracking_pass.cpp      | 88 +++++++++++++++----
+ 2 files changed, 81 insertions(+), 22 deletions(-)
+
+diff --git a/src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp b/src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp
+index 1030605..d491210 100644
+--- a/src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp
++++ b/src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp
+@@ -35,7 +35,9 @@ static bool IsPossibleToEliminate(IR::Inst* inst, u32 lane) {
+             continue;
+         }
+         // If there are other instructions in-between that use the value we can't eliminate.
+-        if (inst->GetOpcode() != IR::Opcode::ReadLane && inst->GetOpcode() != IR::Opcode::Phi) {
++        // A path that never wrote the register is fine, reading the lane there is undefined anyway.
++        if (inst->GetOpcode() != IR::Opcode::ReadLane && inst->GetOpcode() != IR::Opcode::Phi &&
++            inst->GetOpcode() != IR::Opcode::UndefU32) {
+             return false;
+         }
+         // Visit the right most arguments first
+@@ -79,10 +81,12 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
+         it->second = new_phi;
+ 
+         // Gather all arguments.
+-        boost::container::static_vector<IR::Value, 5> phi_args;
++        boost::container::small_vector<IR::Value, 5> phi_args;
+         for (size_t arg_index = 0; arg_index < inst->NumArgs(); arg_index++) {
+-            IR::Inst* arg_prod = inst->Arg(arg_index).InstRecursive();
+-            const IR::Value arg = GetRealValue(phi_map, arg_prod, lane);
++            IR::Value arg = inst->Arg(arg_index).Resolve();
++            if (!arg.IsImmediate()) {
++                arg = GetRealValue(phi_map, arg.InstRecursive(), lane);
++            }
+             phi_args.push_back(arg);
+         }
+         const IR::Value arg0 = phi_args[0].Resolve();
+@@ -96,6 +100,9 @@ static IR::Value GetRealValue(PhiMap& phi_map, IR::Inst* inst, u32 lane) {
+         }
+         return IR::Value{new_phi};
+     }
++    if (inst->GetOpcode() == IR::Opcode::UndefU32) {
++        return IR::Value{inst};
++    }
+     UNREACHABLE();
+ }
+ 
+diff --git a/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp b/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp
+index fc10f9f..bc506d1 100644
+--- a/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_tracking_pass.cpp
+@@ -278,6 +278,21 @@ public:
+         return index;
+     }
+ 
++    /// Location of an all zero sharp, bound in place of a resource whose sharp was not found.
++    SharpLocation NullSharp() {
++        static constexpr u32 SharpDwords = 8;
++        if (!null_sharp) {
++            null_sharp = info.srt_info.flattened_bufsize_dw;
++            info.srt_info.flattened_bufsize_dw += SharpDwords;
++            info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
++        }
++        return *null_sharp;
++    }
++
++    [[nodiscard]] bool HasNullSharp() const noexcept {
++        return null_sharp.has_value();
++    }
++
+     u32 Add(const FMaskResource& desc) {
+         u32 index = Add(fmask_resources, desc, [&desc](const auto& existing) {
+             return desc.sharp_idx == existing.sharp_idx;
+@@ -296,7 +311,8 @@ private:
+         return static_cast<u32>(descriptors.size()) - 1;
+     }
+ 
+-    const Info& info;
++    Info& info;
++    std::optional<u32> null_sharp;
+     BufferResourceList& buffer_resources;
+     ImageResourceList& image_resources;
+     SamplerResourceList& sampler_resources;
+@@ -378,8 +394,6 @@ SharpSources FindSharpSources(const IR::Inst* handle, u32 pc) {
+         return sources;
+     }
+ 
+-    bool found_read_const_buffer = false;
+-
+     boost::container::small_vector<const IR::Inst*, 8> visited;
+     std::queue<const IR::Inst*> queue;
+     queue.push(handle);
+@@ -391,11 +405,20 @@ SharpSources FindSharpSources(const IR::Inst* handle, u32 pc) {
+             sources.push_back(inst);
+             continue;
+         }
+-        found_read_const_buffer |= inst->GetOpcode() == IR::Opcode::ReadConstBuffer;
+-        if (inst->GetOpcode() != IR::Opcode::Phi) {
++        size_t first_arg = 0;
++        switch (inst->GetOpcode()) {
++        case IR::Opcode::Phi:
++        case IR::Opcode::ReadFirstLane:
++            break;
++        case IR::Opcode::SelectU32:
++            first_arg = 1; // Skip the condition
++            break;
++        default:
++            LOG_DEBUG(Render_Recompiler, "Sharp source search stopped at {} pc={:#x}",
++                      inst->GetOpcode(), pc);
+             continue;
+         }
+-        for (size_t arg = inst->NumArgs(); arg--;) {
++        for (size_t arg = inst->NumArgs(); arg-- > first_arg;) {
+             const IR::Value arg_value = inst->Arg(arg);
+             if (arg_value.IsImmediate()) {
+                 continue;
+@@ -407,13 +430,6 @@ SharpSources FindSharpSources(const IR::Inst* handle, u32 pc) {
+             }
+         }
+     }
+-    if (sources.empty()) {
+-        if (found_read_const_buffer) {
+-            UNREACHABLE_MSG("Bindless sharp access detected pc={:#x}", pc);
+-        } else {
+-            UNREACHABLE_MSG("Unable to find sharp sources pc={:#x}", pc);
+-        }
+-    }
+     return sources;
+ }
+ 
+@@ -457,8 +473,15 @@ SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
+     }
+ }
+ 
+-SharpLocation TrackSharp(const IR::Inst* inst, const IR::Block& current_parent, u32 pc = 0) {
++SharpLocation TrackSharp(const IR::Inst* inst, const IR::Block& current_parent,
++                         Descriptors& descriptors, u32 pc = 0) {
+     auto sources = FindSharpSources(inst, pc);
++    if (sources.empty()) {
++        LOG_ERROR(Render_Recompiler,
++                  "BACHATA_SHARP no source for {}, binding a null resource pc={:#x}",
++                  inst->GetOpcode(), pc);
++        return descriptors.NullSharp();
++    }
+     size_t num_sources = sources.size();
+     ASSERT(current_parent.cfg_block);
+ 
+@@ -487,7 +510,11 @@ SharpLocation TrackSharp(const IR::Inst* inst, const IR::Block& current_parent,
+         }
+     }
+ 
+-    ASSERT_MSG(sources.size() == 1, "Unable to deduce sharp source");
++    if (sources.size() != 1) {
++        LOG_ERROR(Render_Recompiler,
++                  "BACHATA_SHARP {} possible sources, using the first one pc={:#x}", sources.size(),
++                  pc);
++    }
+     return SharpLocationFromSource(sources[0]);
+ }
+ 
+@@ -521,7 +548,7 @@ void PatchBufferSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
+         // Normal buffer resource.
+         IR::Inst* buffer_handle = handle->Arg(0).InstRecursive();
+         const auto inst_info = inst.Flags<IR::BufferInstInfo>();
+-        const auto sharp_idx = TrackSharp(buffer_handle, block, inst_info.pc);
++        const auto sharp_idx = TrackSharp(buffer_handle, block, descriptors, inst_info.pc);
+         const auto buffer = info.ReadUdSharp<AmdGpu::Buffer>(sharp_idx);
+         buffer_binding = descriptors.Add(BufferResource{
+             .sharp_idx = sharp_idx,
+@@ -544,7 +571,7 @@ void PatchImageSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
+     // Read image sharp.
+     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
+     const IR::Inst* image_handle = inst.Arg(0).InstRecursive();
+-    const auto tsharp = TrackSharp(image_handle, block, inst_info.pc);
++    const auto tsharp = TrackSharp(image_handle, block, descriptors, inst_info.pc);
+     const bool is_atomic = IsImageAtomicInstruction(inst);
+     const bool is_written = inst.GetOpcode() == IR::Opcode::ImageWrite || is_atomic;
+     const bool is_storage =
+@@ -653,7 +680,7 @@ void PatchImageSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
+             // Normal sampler resource.
+             const auto& [sampler_handle, disable_aniso] =
+                 TryDisableAnisoLod0(sampler->Arg(0).InstRecursive());
+-            const auto ssharp = TrackSharp(sampler_handle, block, inst_info.pc);
++            const auto ssharp = TrackSharp(sampler_handle, block, descriptors, inst_info.pc);
+             sampler_binding = descriptors.Add(SamplerResource{
+                 .sharp_idx = ssharp,
+                 .is_inline_sampler = false,
+@@ -1190,6 +1217,27 @@ void PatchImageArgs(IR::Block& block, IR::Inst& inst, Info& info) {
+     }
+ }
+ 
++/// Writes the guest code to the log so that a sharp pattern that is not handled can be reproduced.
++static void LogGuestCode(const IR::Program& program) {
++    static constexpr u32 DwordsPerLine = 16;
++    static constexpr u32 MaxDwords = 8192;
++    u32 num_dwords = 0;
++    for (const auto& inst : program.ins_list) {
++        num_dwords += inst.length / sizeof(u32);
++    }
++    const auto* code = reinterpret_cast<const u32*>(program.info.pgm_base);
++    LOG_ERROR(Render_Recompiler, "BACHATA_SHARP code {} {:#x} dwords={}", program.info.stage,
++              program.info.pgm_hash, num_dwords);
++    num_dwords = std::min(num_dwords, MaxDwords);
++    for (u32 i = 0; i < num_dwords; i += DwordsPerLine) {
++        std::string line;
++        for (u32 j = i; j < std::min(i + DwordsPerLine, num_dwords); ++j) {
++            fmt::format_to(std::back_inserter(line), "{:08x}", code[j]);
++        }
++        LOG_ERROR(Render_Recompiler, "BACHATA_SHARP {:05} x{}", i, line);
++    }
++}
++
+ void ResourceTrackingPass(IR::Program& program, const Profile& profile) {
+     // Iterate resource instructions and patch them after finding the sharp.
+     auto& info = program.info;
+@@ -1206,6 +1254,10 @@ void ResourceTrackingPass(IR::Program& program, const Profile& profile) {
+         }
+     }
+ 
++    if (descriptors.HasNullSharp()) {
++        LogGuestCode(program);
++    }
++
+     // Pass 2: Patch instruction args
+     for (IR::Block* const block : program.blocks) {
+         for (IR::Inst& inst : block->Instructions()) {
+-- 
+2.43.0
+

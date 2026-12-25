@@ -100,6 +100,12 @@ Eksikler: kumanda titreşimi ve hareket algılayıcısı ayarları saklanır, em
 Çekirdek ve Turnip açıldı, Ratchet & Clank 01.09 güncellemesiyle tanındı, ama siyah ekranda kaldı.
 
 - **Neden:** FEX köprüsü 1 ile 4095 arasındaki her işaretçi değerini geçersiz adres sayıp çağrıyı reddediyordu. Oyunlar yeni iş parçacığına çoğu zaman adres yerine sıra numarası verir. Günlükte iki dörtlü grubun her birinde 1, 2 ve 3 numaralı işçiler açılmamış; oyun tek kare gönderip durmuş. Hata özgün çekirdekte de var.
-- **Düzeltme:** `patches/core/0005-is-parcaciklari.patch`. Aynı davranış küçük bir PS4 programıyla eski çekirdekte üretildi, yenisinde dört işçi de açılıp işini bitirdi. (QEMU bu denemelerin yarısından çoğunda kendi içinde çöküyor; eski çekirdekte de aynı.) Oyunun kendisi yeni sürümle henüz denenmedi.
+- **Düzeltme:** `patches/core/0005-is-parcaciklari.patch`. Aynı davranış küçük bir PS4 programıyla eski çekirdekte üretildi, yenisinde dört işçi de açılıp işini bitirdi. (QEMU bu denemelerin yarısından çoğunda kendi içinde çöküyor; eski çekirdekte de aynı.) İkinci denemede oyun bu noktayı geçti.
 - **Yeni kayıt:** Oyun 10 ve 30 saniye kare göndermezse günlüğe `BACHATA_STALL` satırları yazılır: hangi iş parçacığı hangi işlevde bekliyor.
 - **Ekran yönü:** Uygulama varsayılan olarak dikeye kilitliydi. Artık cihazı izler; menüdeki düğme otomatik, yatay ve dikey arasında geçer (`patches/android/0004-ekran-yonu.patch`).
+
+### İkinci deneme: açılıştan 4 saniye sonra çökme
+
+- **Neden:** `0x479ce9a9` hesaplama gölgelendiricisi çevrilirken bir resim kaynağının adresi izlenemedi ve çekirdek kendini durdurdu (çıkış 133). Özgün çekirdekte iki kalıp bu hataya yol açıyor: vektör şeridine yalnız bazı dallarda saklanan adres ve `V_READFIRSTLANE_B32` ile taşınan adres. Oyunun hangisini kullandığı günlükten anlaşılmıyor.
+- **Düzeltme:** `patches/core/0006-kaynak-izleme.patch` iki kalıbı da izler (shadPS4 #4906, #5074 ve #5059'daki yaklaşım). İzi yine bulunamayan kaynak boş bağlanır, oyun sürer ve gölgelendiricinin kodu günlüğe `BACHATA_SHARP` satırlarıyla yazılır.
+- **Sınama:** Rastgele üretilmiş 6000 geçerli gölgelendiricide çökme 27'den 0'a indi, hepsi doğru resmi bağladı. Eskiden çalışanların 5973'ünden 14'ünün çıktısı değişti. `spirv-val` denenen 1226 çıktının hepsini geçerli buldu. Oyunun kendisi bu sürümle henüz denenmedi.

@@ -13,6 +13,7 @@ git apply --index /yol/patches/core/0002-upstream-duzeltmeleri.patch
 git apply --index /yol/patches/core/0003-hizlandirma.patch
 git apply --index /yol/patches/core/0004-renk-ve-olay-bayragi.patch
 git apply --index /yol/patches/core/0005-is-parcaciklari.patch
+git apply --index /yol/patches/core/0006-kaynak-izleme.patch
 ```
 
 Uygulama kaynağında:
