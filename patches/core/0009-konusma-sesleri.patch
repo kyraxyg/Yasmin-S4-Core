@@ -1,0 +1,71 @@
+From 8909b198010ce65e3eb3a895e6b8f2d9246314c4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:40:59 +0000
+Subject: [PATCH] Mix all channels of surround sound into the stereo output
+
+Only the front left and right channels of 8 were played. Speech is on the
+center channel, so games with surround sound had no voices.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BxxEDRzgpTunqah2BwAKBb
+---
+ src/platform/bachata/audio_transport.cpp      | 24 +++++++++++--------
+ .../platform/test_bachata_runtime_client.cpp  |  7 +++++-
+ 2 files changed, 20 insertions(+), 11 deletions(-)
+
+diff --git a/src/platform/bachata/audio_transport.cpp b/src/platform/bachata/audio_transport.cpp
+index 9b0e11d..3862278 100644
+--- a/src/platform/bachata/audio_transport.cpp
++++ b/src/platform/bachata/audio_transport.cpp
+@@ -42,16 +42,20 @@ std::vector<std::int16_t> ConvertPcmToStereo(const void* source, std::uint32_t f
+         return static_cast<std::int16_t>(std::lround(scaled * 32767.0f));
+     };
+     for (std::uint32_t frame = 0; frame < frames; ++frame) {
+-        float left = 0.0f;
+-        float right = 0.0f;
+-        if (is_float) {
+-            const auto* samples = static_cast<const float*>(source) + frame * channels;
+-            left = samples[0];
+-            right = channels == 1 ? left : samples[1];
+-        } else {
+-            const auto* samples = static_cast<const std::int16_t*>(source) + frame * channels;
+-            left = samples[0] / 32768.0f;
+-            right = channels == 1 ? left : samples[1] / 32768.0f;
++        const std::size_t offset = static_cast<std::size_t>(frame) * channels;
++        const auto sample = [&](std::size_t channel) {
++            return is_float ? static_cast<const float*>(source)[offset + channel]
++                            : static_cast<const std::int16_t*>(source)[offset + channel] / 32768.0f;
++        };
++        float left = sample(0);
++        float right = channels == 1 ? left : sample(1);
++        if (channels == 8) {
++            // Front left and right, center, LFE, then two left/right pairs for the back and the
++            // sides. Games play speech through the center. As on the console, the LFE is left out.
++            constexpr float Minus3dB = 0.7071f;
++            const float center = sample(2);
++            left += Minus3dB * (center + sample(4) + sample(6));
++            right += Minus3dB * (center + sample(5) + sample(7));
+         }
+         result[frame * 2] = convert(left);
+         result[frame * 2 + 1] = convert(right);
+diff --git a/tests/platform/test_bachata_runtime_client.cpp b/tests/platform/test_bachata_runtime_client.cpp
+index 4266d14..ea5af9c 100644
+--- a/tests/platform/test_bachata_runtime_client.cpp
++++ b/tests/platform/test_bachata_runtime_client.cpp
+@@ -274,7 +274,12 @@ TEST(BachataAudioTransport, ConvertsGuestPcmToStereoS16) {
+ 
+     const std::array<std::int16_t, 8> surround{100, 200, 300, 400, 500, 600, 700, 800};
+     EXPECT_EQ(ConvertPcmToStereo(surround.data(), 1, 8, false, 0.5f),
+-              (std::vector<std::int16_t>{50, 100}));
++              (std::vector<std::int16_t>{580, 701}));
++
++    // Speech is on the center channel alone, the LFE is left out.
++    const std::array<float, 16> speech{0, 0, 0.5f, 0, 0, 0, 0, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0};
++    EXPECT_EQ(ConvertPcmToStereo(speech.data(), 2, 8, true, 1.0f),
++              (std::vector<std::int16_t>{11585, 11585, 0, 0}));
+ }
+ #endif
+ 
+-- 
+2.43.0
+

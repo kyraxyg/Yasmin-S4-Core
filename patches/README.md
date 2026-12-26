@@ -16,6 +16,7 @@ git apply --index /yol/patches/core/0005-is-parcaciklari.patch
 git apply --index /yol/patches/core/0006-kaynak-izleme.patch
 git apply --index /yol/patches/core/0007-bekleme-ve-geri-okuma.patch
 git apply --index /yol/patches/core/0008-govde-ici-tablolar.patch
+git apply --index /yol/patches/core/0009-konusma-sesleri.patch
 ```
 
 Uygulama kaynağında:

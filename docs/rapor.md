@@ -126,3 +126,11 @@ Oyun başlık ekranını 30 fps ile gösterdi. İki ayrı sorun kaldı; düzeltm
 - **Düzeltme:** `patches/core/0008-govde-ici-tablolar.patch`. Eldeli toplama artık hesaplanır. Başka bir nedenle yarım sabit kalan kaynak da çökme yerine boş bağlanır.
 - **Sınama:** Rapordaki 11 oyun gölgelendiricisinin 10'u eski kodla masaüstünde çöktü, yeni kodla 11'i de çevrildi, `spirv-val` hepsini geçerli buldu. Çökme anında çevrilen `0xa2ccea43` raporda kod olarak yok; aynı nedenle çöktüğü, okunan adresin biçiminden çıkarıldı.
 - **Dokunmatik tuşlar:** Kapatılınca yalnız saydam yapılıyorlardı; yazı gölgeleri siyah kalıyor, görünmeyen PS tuşu menüyü açabiliyordu. Artık ekrandan tamamen kalkarlar (`patches/android/0005-dokunmatik-tuslar.patch`).
+
+### Beşinci deneme: oyun başladı, konuşma sesleri yok
+
+Oyun yükleme ekranını geçti ve oynanabildi; rapor kullanıcının kapatmasıyla bitti, çökme yok. Türkçe ses paketi (`a00s020.tr`) açılmıştı, ama karakterlerin sesi duyulmuyordu.
+
+- **Neden:** Oyun sesi 8 kanallı verir. Android'e giden ses yolu bunun yalnız ön sol ve ön sağ kanalını çalıyor, gerisini atıyordu; konuşma ise orta kanaldadır. Bu özgün Bachata kodundan geliyor ve çevresel ses kullanan her oyunu etkiler.
+- **Düzeltme:** `patches/core/0009-konusma-sesleri.patch` orta, yan ve arka kanalları çekirdeğin masaüstü ses yolundaki PS4 oranlarıyla (0,7071) stereoya katar.
+- **Sınama:** Yalnız orta kanalda ses olan örnek eski kodda sessiz, yenisinde iki hoparlörde de duyulur. Cihazda henüz dinlenmedi.
